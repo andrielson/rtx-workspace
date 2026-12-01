@@ -1,15 +1,24 @@
 // Pre-commit hook: run the lint-staged fixers (Biome on the TS family,
 // Prettier on markdown/yaml/shell/Dockerfile), then the blocking gates:
 // ShellCheck on staged shell files, Compose validation when YAML is staged,
-// and the full type check.
+// and the full type check. The staged listings cover first-party files only.
 // Husky runs the extensionless shell shim `pre-commit`, which delegates here.
 // To skip it in an emergency: `git commit --no-verify`.
 import { $ } from 'bun'
 
+// Agent tooling is outside every quality gate: `.prettierignore` and
+// `biome.json` already skip `.agents/` and `.zcode/`, so the staged listings
+// here skip them too. The skills CLI rewrites vendored skills on update, and
+// their scripts were never written against `.shellcheckrc`.
+const agentTooling = [':(exclude).agents', ':(exclude).zcode']
+
 const stagedFiles = async (...pathspecs: string[]): Promise<string[]> => {
   // Bun Shell interpolates each array element as its own escaped argument,
   // so filenames with whitespace are safe here.
-  const listing = await $`git diff --cached --name-only --diff-filter=ACMR -- ${pathspecs}`.quiet().nothrow().text()
+  const listing = await $`git diff --cached --name-only --diff-filter=ACMR -- ${[...pathspecs, ...agentTooling]}`
+    .quiet()
+    .nothrow()
+    .text()
   return listing.split('\n').filter((file) => file.length > 0)
 }
 
