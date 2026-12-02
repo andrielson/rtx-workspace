@@ -395,20 +395,31 @@ flipped to public once, manually, in the package settings.
 ## Lint, formatting and type checking
 
 Formatting is split between two tools with strict ownership — they never
-touch the same file (the decision is recorded in
+touch the same file, and Biome has precedence: Prettier is only used for
+what Biome cannot handle (the decision is recorded in
 [ADR 0002](docs/adr/0002-husky-lint-staged-prettier-quality-gate.md)):
 
-- **Biome** owns the TS family (`ts`, `tsx`, `js`, `jsx`, `json`, `jsonc`):
-  lint, formatting and import organization, configured in `biome.json`.
-- **Prettier** owns markdown, YAML, shell and Dockerfile, configured in
-  `.prettierrc` with `prettier-plugin-sh` (which embeds shfmt's engine for
-  shell). `.prettierignore` excludes the Biome-owned extensions so a
-  repo-wide Prettier run never crosses the boundary.
+- **Biome** owns the TS family (`ts`, `tsx`, `js`, `jsx`, `json`, `jsonc`),
+  Markdown (`md`, `markdown`) and YAML (`yaml`, `yml`, `cff`): lint,
+  formatting and import organization, configured in `biome.json`.
+- **Prettier** owns shell and Dockerfile, configured in `.prettierrc` with
+  `prettier-plugin-sh` (which embeds shfmt's engine for shell).
+  `.prettierignore` excludes the Biome-owned extensions so a repo-wide
+  Prettier run never crosses the boundary.
+
+`biome.json` enables `markdown.parser.frontmatter`, which is off by default
+in Biome. Without it, Biome does not recognise frontmatter — the block every
+agent skill file (`SKILL.md`) opens with — and rewrites it as Markdown: it
+inserts a blank line after the opening delimiter, and a one-line block
+becomes a heading under the closing one. With the option on, frontmatter is
+kept verbatim and only the body is formatted. `biome migrate` does not turn
+it on either, so an upgrade that reports an up-to-date configuration can
+still rewrite frontmatter.
 
 ```bash
-bun run lint         # Biome check (TS family)
+bun run lint         # Biome check (TS family, Markdown, YAML)
 bun run lint:fix     # Biome check --write
-bun run format       # Prettier --write (markdown/yaml/shell/Dockerfile)
+bun run format       # Prettier --write (shell/Dockerfile)
 bun run format:check # Prettier --check, no changes applied
 bun run lint:sh      # ShellCheck over the first-party scripts
 bun run lint:compose # docker compose config over the Tests compose file
@@ -420,11 +431,16 @@ enabled, known-noise codes disabled). The Compose validation checks the
 compose-spec schema; the gitignored env file is declared `required: false`,
 so it also works on fresh clones.
 
-Agent worktrees sit outside these gates from both directions. Claude Code
-checks its worktrees out inside the repository, under `.claude/worktrees/`
-(git-ignored there, and excluded by name in `.prettierignore` and
-`biome.json`, since Prettier does not read `.gitignore`). ZCode checks its
-out under `~/.zcode/worktrees/`, outside the repository, where no
+Agent tooling and worktrees sit outside these gates from both directions.
+`.agents/` and `.zcode/` hold the vendored skills and are excluded from both
+formatters. `biome.json` excludes all of `.claude/` as well: Biome follows
+symlinks, and `.claude/skills/*` are symlinks into `.agents/skills/`, so
+excluding only the real directories would let a repo-wide run reach the
+vendored skills through the links. Claude Code checks its worktrees out
+inside the repository, under `.claude/worktrees/` (git-ignored there, and
+excluded by name in `.prettierignore`, since Prettier does not read
+`.gitignore`; `biome.json` already covers it through `.claude/`). ZCode
+checks its out under `~/.zcode/worktrees/`, outside the repository, where no
 repo-relative run reaches them. The exclusions in `biome.json` are written
 relative to the project root — `!.zcode`, never `!**/.zcode` — because
 Biome also tests a `**/` negation against the project directory's own
@@ -443,8 +459,8 @@ shell shim delegating to its sibling `.ts` implementation — the same files
 `lint` and `typecheck` cover.
 
 - `pre-commit` — lint-staged runs the fixers on staged files and re-stages
-  what changed (Biome on the TS family, Prettier on its own types,
-  configured in `.lintstagedrc.json`); then the blocking gates: ShellCheck
+  what changed (Biome and Prettier, each on the files it owns, configured
+  in `.lintstagedrc.json`); then the blocking gates: ShellCheck
   on staged shell files, Compose validation when YAML is staged, and the
   full type check. The gates look at first-party staged files only: agent
   tooling under `.agents/` and `.zcode/` sits outside every quality gate,
@@ -464,8 +480,8 @@ Escape hatches for emergencies: `git commit --no-verify` (or
 entirely (e.g. `HUSKY=0 bun install` skips hook activation).
 
 VS Code is preconfigured (`.vscode/`) to format on save with the same tools
-as the hooks: Biome for the TS family, the Prettier extension for markdown,
-YAML, shell and Dockerfile.
+as the hooks: the Biome extension for the TS family, Markdown and YAML, and
+the Prettier extension for shell and Dockerfile.
 
 ## Agent tooling
 
@@ -506,8 +522,8 @@ The repository versions ZCode agent tooling alongside the stack itself:
   images from the `src/` context through the tracked `tests/src` symlink
   ([ADR 0007](docs/adr/0007-standalone-tests-compose-symlink-context.md)).
 - Formatting is split with strict ownership: Biome enforces lint,
-  formatting and import ordering for the TS family; Prettier formats
-  markdown, YAML, shell and Dockerfile. `tsc --noEmit` checks types. Git
+  formatting and import ordering for the TS family, Markdown and YAML;
+  Prettier formats shell and Dockerfile. `tsc --noEmit` checks types. Git
   hooks (Husky + lint-staged) run the fixers and gates on every commit —
   see [Git hooks](#git-hooks-husky).
 - Shell strings prefer single quotes for literals without expansions;
