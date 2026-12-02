@@ -637,7 +637,9 @@ describe('user-install', () => {
       expect(await execBare('command -v ruby || true')).toBe('')
     }, 60_000)
 
-    // Corepack ships inside fnm's Node, so the node bundle makes the
+    // Corepack lives inside fnm's Node — bundled by Node up to 24, and from
+    // 25 on installed into the Node by the bundle itself, since Node's
+    // distributions stopped shipping it — so the node bundle makes the
     // three package-manager binaries real with zero nix duplication:
     // enable wrote the pnpm/yarn shims next to corepack (inside the Node
     // installation, so they persist with the volume), and install

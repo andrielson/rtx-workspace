@@ -485,14 +485,28 @@ setup_node() {
   eval "$(fnm env --shell bash)"
   node --version
 
-  # Corepack ships inside fnm's Node — the exact Node this bundle manages —
-  # so nothing joins the Nix profile for it (the nixpkgs one would always
-  # run nix's node through its patched shebang). enable lands the
-  # pnpm/yarn shims next to corepack itself — realpathed into the Node
-  # installation's bin, where every later interactive shell finds them —
-  # and is idempotent by design. The shims live inside one Node version's
-  # installation, so a Node version installed later needs `corepack
-  # enable` again (noted in the README).
+  # Node distributes corepack only up to (but not including) 25, so every
+  # later Node — whichever line lts-latest resolves to — arrives without
+  # it, and the bundle installs it into the exact Node it just activated
+  # whenever that Node ships none: the manual install path from corepack's
+  # README, with npm's global prefix resolving to that Node's own
+  # installation, so the binary lands where the bundled one used to be and
+  # every step below reads the same on either kind of Node. A Node that
+  # still bundles corepack (22, 24) skips this untouched.
+  if ! command -v corepack > /dev/null; then
+    _log 'Installing corepack into the default Node...'
+    npm install --global corepack@latest
+  fi
+
+  # Corepack lives inside fnm's Node — the exact Node this bundle manages,
+  # bundled by Node or installed just above — so nothing joins the Nix
+  # profile for it (the nixpkgs one would always run nix's node through
+  # its patched shebang). enable lands the pnpm/yarn shims next to
+  # corepack itself — realpathed into the Node installation's bin, where
+  # every later interactive shell finds them — and is idempotent by
+  # design. The shims live inside one Node version's installation, so a
+  # Node version installed later needs `corepack enable` again (noted in
+  # the README).
   _log 'Enabling corepack (pnpm and yarn shims)...'
   corepack enable
 
