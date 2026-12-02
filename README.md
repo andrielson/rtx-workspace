@@ -423,7 +423,10 @@ shell shim delegating to its sibling `.ts` implementation — the same files
   what changed (Biome on the TS family, Prettier on its own types,
   configured in `.lintstagedrc.json`); then the blocking gates: ShellCheck
   on staged shell files, Compose validation when YAML is staged, and the
-  full type check.
+  full type check. The gates look at first-party staged files only: agent
+  tooling under `.agents/` and `.zcode/` sits outside every quality gate,
+  as it does for the formatters — the skills CLI rewrites the vendored
+  skills stored there on update.
 - `pre-push` — the `Dockerfile` block of the Docker suite only
   (`bun test --only-failures --test-name-pattern Dockerfile`), so the slow
   tests run once per push instead of per commit. The `user-install` half
