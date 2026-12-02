@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { $ } from 'bun'
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -223,6 +223,110 @@ describe('user-install', () => {
       // mise behind the always-on union would install it on volumes
       // provisioned with the ruby bundle skipped.
       expect(alwaysOnPackages).not.toContain('nixpkgs#mise')
+    })
+  })
+
+  // The node bundle's corepack step, run for real against a stand-in Node:
+  // Node stopped distributing corepack at 25, so every Node from there on —
+  // whichever line lts-latest resolves to — arrives without it, and
+  // `corepack enable` against such a Node aborted the whole first boot with
+  // exit 127. The
+  // lifted setup_node runs under the bootstrap's own error semantics with
+  // stub fnm, node, npm and corepack on PATH, each recording its
+  // invocation; the npm stub lands a corepack stub the way npm lands the
+  // package's bins into the Node installation's own. No network: the real
+  // distributions are the Docker suite's user-install block's to prove.
+  describe('node bundle', () => {
+    const setup = liftHelper('setup_node')
+    const logLine = liftHelper('_log')
+    const bundles = liftHelper('install_bundles')
+
+    // One stand-in Node per run: a bin directory whose PATH holds the stubs
+    // (plus the system utilities the bundle calls, grep among them), a
+    // fresh home for the .bashrc line, and the invocation log the stubs
+    // append to. Ships corepack or not, as the Node distributions do.
+    const runSetupNode = async (shipsCorepack: boolean) => {
+      const dir = mkdtempSync(join(workDir, 'node-'))
+      const bin = join(dir, 'bin')
+      const home = join(dir, 'home')
+      const log = join(dir, 'calls.log')
+      const corepackStub = join(dir, 'corepack.stub')
+      mkdirSync(bin)
+      mkdirSync(home)
+      writeFileSync(log, '')
+
+      // Every stub records its invocation line, then plays its part.
+      const stub = (path: string, name: string, body = '') => {
+        writeFileSync(
+          path,
+          `#!/bin/bash\nset -euo pipefail\nprintf '${name} %s\\n' "$*" >> "\${NODE_STUB_LOG}"\n${body}\n`,
+        )
+        chmodSync(path, 0o755)
+      }
+      stub(
+        join(bin, 'fnm'),
+        'fnm',
+        'if [[ $# -gt 0 && "$1" == "install" ]]; then echo "Installing Node v99.0.0 (x64)"; fi',
+      )
+      stub(join(bin, 'node'), 'node', 'echo v99.0.0')
+      // npm install --global lands the package's bins in the Node
+      // installation's bin: here, corepack, copied from its prepared stub.
+      stub(
+        join(bin, 'npm'),
+        'npm',
+        'if [[ $# -gt 0 && "$1" == "install" ]]; then cp --preserve=mode "$NODE_STUB_COREPACK" "$(dirname -- "$0")/corepack"; fi',
+      )
+      stub(corepackStub, 'corepack')
+      if (shipsCorepack) stub(join(bin, 'corepack'), 'corepack')
+
+      const path = join(dir, 'setup_node.sh')
+      // The bootstrap's own _log and error semantics around the lifted
+      // bundle step, run from the stand-in home as the script does.
+      writeFileSync(path, `set -euo pipefail\n${logLine}\n${setup}\ncd "\${HOME}"\nsetup_node\n`)
+
+      const proc = await $`bash ${path}`
+        .env({ PATH: `${bin}:/usr/bin:/bin`, HOME: home, NODE_STUB_LOG: log, NODE_STUB_COREPACK: corepackStub })
+        .nothrow()
+        .quiet()
+      return {
+        exitCode: proc.exitCode,
+        stderr: proc.stderr.toString(),
+        calls: readFileSync(log, 'utf8')
+          .split('\n')
+          .filter((line) => line.startsWith('npm ') || line.startsWith('corepack ')),
+      }
+    }
+
+    test('setup_node is found in the Bootstrap script', () => {
+      expect(setup, 'setup_node not found in user-install.sh — renamed?').not.toBe('')
+    })
+
+    test('a Node that ships no corepack gets it installed into itself before enable and the global defaults', async () => {
+      const { exitCode, stderr, calls } = await runSetupNode(false)
+      expect(stderr).not.toContain('command not found')
+      expect(exitCode).toBe(0)
+      // The order is the contract: enable needs corepack in place, and
+      // the global defaults need the enable.
+      expect(calls).toEqual([
+        'npm install --global corepack@latest',
+        'corepack enable',
+        'corepack install --global pnpm@latest yarn@latest',
+      ])
+    }, 30_000)
+
+    test('a Node that still bundles corepack keeps it — nothing is installed over it', async () => {
+      const { exitCode, calls } = await runSetupNode(true)
+      expect(exitCode).toBe(0)
+      expect(calls).toEqual(['corepack enable', 'corepack install --global pnpm@latest yarn@latest'])
+    }, 30_000)
+
+    test('runs after the opencode bundle and before the ruby bundle', () => {
+      const opencodeIndex = bundles.indexOf('run_bundle OPENCODE')
+      const nodeIndex = bundles.indexOf('run_bundle NODE')
+      const rubyIndex = bundles.indexOf('run_bundle RUBY')
+      expect(opencodeIndex).toBeGreaterThanOrEqual(0)
+      expect(nodeIndex).toBeGreaterThan(opencodeIndex)
+      expect(rubyIndex).toBeGreaterThan(nodeIndex)
     })
   })
 

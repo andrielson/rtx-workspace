@@ -36,6 +36,8 @@ Corepack ships inside Node.js itself (bundled since 16.9), and the NODE [Bundle]
 
 The rejection is therefore structural, not a version lag: the NODE bundle instead drives fnm's own corepack (`corepack enable`, then `corepack install --global pnpm@latest yarn@latest`), so the package managers ride the exact Node installation they belong to and re-enable naturally with each new Node.
 
+**Update (2026-12-02).** The premise that every fnm-installed Node ships corepack stopped holding upstream: Node distributes corepack only up to (but not including) 25 ([corepack's README](https://github.com/nodejs/corepack)), and Node 26 became the LTS line on 2026-10-28 — so `fnm install --lts` landed a Node with no `corepack` on its `bin`, and the bundle's bare `corepack enable` aborted the first boot with exit 127. The rejection above stands unchanged (the nix package's duplication and patched-shebang clash are the same); what changed is the bundle's first step: when the default Node ships no corepack, it runs the manual install corepack's README documents, `npm install --global corepack`, whose global prefix is that Node's own installation — so the binary sits where the bundled one used to, and everything else reads the same on either kind of Node.
+
 ## References
 
 - [ADR 0003](../adr/0003-nix-as-toolchain-mechanism.md) — Nix as the toolchain mechanism, the pinned registry, the pure-profile rule and the unfree escape hatch

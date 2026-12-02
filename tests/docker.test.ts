@@ -519,19 +519,20 @@ describe('user-install', () => {
   describe('default profile', () => {
     // One row per default-profile tool, run on the bare-exec surface. The
     // expected shapes stay loose: versions float with nixpkgs-unstable by
-    // design (ADR 0003). quarkus prints a bare semver; the gradle row pins
-    // the 9 line (the bundle names gradle_9 explicitly, since the pinned
-    // registry carries both majors side by side); the yq row asserts the Go
-    // implementation (the nixpkgs yq-go rename gotcha); the compose row pins
-    // the CLI plugin nixpkgs' docker-client bundles (composeSupport) — the
-    // workspace speaks `docker compose` out of the box, not just the bare
-    // CLI.
+    // design (ADR 0003). quarkus prints a bare version — at least
+    // major.minor, with however many numeric parts the release carries
+    // (four since 3.40.1.1); the gradle row pins the 9 line (the bundle
+    // names gradle_9 explicitly, since the pinned registry carries both
+    // majors side by side); the yq row asserts the Go implementation (the
+    // nixpkgs yq-go rename gotcha); the compose row pins the CLI plugin
+    // nixpkgs' docker-client bundles (composeSupport) — the workspace speaks
+    // `docker compose` out of the box, not just the bare CLI.
     test.each([
       ['java --version', /GraalVM CE/],
       ['gradle --version', /Gradle 9\.\d+/],
       ['kotlin -version 2>&1', /Kotlin version \d+\.\d+/],
       ['mvn --version', /Apache Maven \d+\.\d+/],
-      ['quarkus --version', /^\d+\.\d+\.\d+$/],
+      ['quarkus --version', /^\d+\.\d+(\.\d+)*$/],
       ['scala -version 2>&1', /Scala code runner version:? \d+\.\d+/],
       ['rustc --version', /^rustc \d+\.\d+/],
       ['cargo --version', /^cargo \d+/],
@@ -607,8 +608,11 @@ describe('user-install', () => {
       // only carries the 3.4 alias — must switch resolution onto that
       // version's own install dir, a path the bare alias never produces.
       // mise's activation wraps cd, so entering the directory re-resolves
-      // even under bash -ic's non-tty prompt.
-      expect(await execBare('mise settings get idiomatic_version_file_enable_tools')).toBe('["ruby"]')
+      // even under bash -ic's non-tty prompt. The setting is per user: the
+      // bootstrap writes it to ubuntu's config, and execBare is root
+      // (HOME=/root — the final image stage sets no USER), where mise reads
+      // no such setting; the interactive surface runs as ubuntu.
+      expect(await execInteractive('mise settings get idiomatic_version_file_enable_tools')).toBe('["ruby"]')
       const resolved = await execInteractive(`v="$(mise current ruby)"
         d="$(mktemp --directory)"
         printf '%s\\n' "$v" > "$d/.ruby-version"
@@ -637,7 +641,9 @@ describe('user-install', () => {
       expect(await execBare('command -v ruby || true')).toBe('')
     }, 60_000)
 
-    // Corepack ships inside fnm's Node, so the node bundle makes the
+    // Corepack lives inside fnm's Node — bundled by Node up to 24, and from
+    // 25 on installed into the Node by the bundle itself, since Node's
+    // distributions stopped shipping it — so the node bundle makes the
     // three package-manager binaries real with zero nix duplication:
     // enable wrote the pnpm/yarn shims next to corepack (inside the Node
     // installation, so they persist with the volume), and install

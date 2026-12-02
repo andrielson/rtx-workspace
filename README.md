@@ -177,13 +177,19 @@ suit the common GPU-less case; override the env for CUDA), the
 self-updating agent CLIs Claude Code and OpenCode (`claude`, `opencode` —
 they rewrite their own binary), Node via fnm (`node`: `fnm install --lts`
 with `lts-latest` as the default, wired interactive-only into `~/.bashrc`
-as nvm was — corepack ships inside that Node, so the same bundle enables
-its pnpm and yarn shims and pre-installs both as the global defaults used
-outside projects with a `packageManager` field, with
+as nvm was — corepack lives inside that Node: Node bundles it up to 24
+and stopped distributing it at 25, so on every Node from 25 on — whichever
+line `lts-latest` resolves to — the same bundle installs it into the Node
+it just activated (`npm install --global corepack`; npm's global prefix is
+that Node's own installation) whenever the distribution ships none. Either
+way the bundle enables corepack's pnpm
+and yarn shims and pre-installs both as the global defaults used outside
+projects with a `packageManager` field, with
 `COREPACK_ENABLE_DOWNLOAD_PROMPT=0` baked into the image so a first
 download never blocks a non-TTY shell on corepack's Y/n confirmation; the
 shims live inside one Node version's installation, so a Node version
-installed later needs `corepack enable` again), Ruby via mise (`ruby`:
+installed later needs `corepack enable` again — preceded, on a Node from
+25 on, by `npm install --global corepack`), Ruby via mise (`ruby`:
 mise itself rides the profile store-safe — the nixpkgs package ships the
 marker that disables its self-update — and installs precompiled glibc
 Rubies into `~/.local/share/mise`, honoring `.ruby-version` through the
@@ -332,7 +338,12 @@ branch` paging through less under a real pty (`script`), `git help git`
   another bundle's skip variable never leaks in. The same file pins the
   always-on `linux` union to the git runtime dependencies themselves —
   `nixpkgs#less` and `nixpkgs#man-db` — so neither can silently slip behind
-  a skip variable.
+  a skip variable. The node bundle's `setup_node` runs there as well,
+  lifted by name under the bootstrap's own error semantics against stub
+  `fnm`, `node`, `npm` and `corepack` on `PATH` that record their calls: a
+  Node that ships no corepack — every distribution from 25 on — gets
+  `npm install --global corepack` ahead of `corepack enable` and the global
+  defaults, and one that still bundles it gets nothing installed over it.
 - `tests/env-loader.test.ts` sources the Env loader in a sandbox home,
   Docker-free, and pins what it exports onto every shell surface:
   `MANPATH` (the profile's man directory) and `EDITOR=nano` — git's man
