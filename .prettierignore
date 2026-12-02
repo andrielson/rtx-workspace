@@ -3,11 +3,13 @@
 # lockfiles, vendored agent tooling, husky's generated shims, or file types
 # outside Prettier's scope here (markdown/yaml/shell/Dockerfile). Agent
 # worktree checkouts are git-ignored, which Prettier does not read, so they
-# need an entry of their own. Ignore files are excluded too:
-# prettier-plugin-sh only supports them best-effort (negation patterns can
-# be mangled). tests/src is a tracked symlink to ../src — a build context,
-# not source; ignoring it guards against explicit-path runs formatting
-# through the link.
+# need an entry of their own: Claude Code checks its worktrees out under
+# .claude/worktrees/, while ZCode keeps its outside the repository (an
+# in-repo .zcode/worktrees/ would already be covered by .zcode/). Ignore
+# files are excluded too: prettier-plugin-sh only supports them best-effort
+# (negation patterns can be mangled). tests/src is a tracked symlink to
+# ../src — a build context, not source; ignoring it guards against
+# explicit-path runs formatting through the link.
 *.ts
 *.tsx
 *.js
