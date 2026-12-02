@@ -6,7 +6,7 @@
       ".husky/**",
       "!**/.agents",
       "!**/.zcode",
-      "!**/.worktrees",
+      "!**/.claude/worktrees",
       "!**/bun.lock",
       "!**/skills-lock.json"
     ]
