@@ -409,6 +409,18 @@ enabled, known-noise codes disabled). The Compose validation checks the
 compose-spec schema; the gitignored env file is declared `required: false`,
 so it also works on fresh clones.
 
+Agent worktrees sit outside these gates from both directions. Claude Code
+checks its worktrees out inside the repository, under `.claude/worktrees/`
+(git-ignored there, and excluded by name in `.prettierignore` and
+`biome.json`, since Prettier does not read `.gitignore`). ZCode checks its
+out under `~/.zcode/worktrees/`, outside the repository, where no
+repo-relative run reaches them. The exclusions in `biome.json` are written
+relative to the project root — `!.zcode`, never `!**/.zcode` — because
+Biome also tests a `**/` negation against the project directory's own
+location: a checkout under a directory with such a name (every agent
+worktree is one) would otherwise get `No files were processed` from
+`bun run lint`.
+
 ## Git hooks (Husky)
 
 Hooks run through [Husky](https://typicode.github.io/husky/) and activate
