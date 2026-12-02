@@ -1,5 +1,5 @@
-// Pre-commit hook: run the lint-staged fixers (Biome on the TS family,
-// Prettier on markdown/yaml/shell/Dockerfile), then the blocking gates:
+// Pre-commit hook: run the lint-staged fixers (Biome on the TS family, Markdown
+// and YAML; Prettier on shell and Dockerfile), then the blocking gates:
 // ShellCheck on staged shell files, Compose validation when YAML is staged,
 // and the full type check. The staged listings cover first-party files only.
 // Husky runs the extensionless shell shim `pre-commit`, which delegates here.

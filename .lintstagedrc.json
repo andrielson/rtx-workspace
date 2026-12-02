@@ -1,5 +1,5 @@
 {
-  "*.{ts,tsx,js,jsx,json,jsonc}": "biome check --write --no-errors-on-unmatched",
-  "*.{md,markdown,yml,yaml,sh,bash}": "prettier --write",
+  "*.{ts,tsx,js,jsx,json,jsonc,md,markdown,yaml,yml,cff}": "biome check --write --no-errors-on-unmatched",
+  "*.{sh,bash}": "prettier --write",
   "**/Dockerfile": "prettier --write"
 }
