@@ -1,0 +1,65 @@
+# PROTOTYPE: Throwaway Compose stack for issue #62 (embedded rootless DinD).
+# No /var/run/docker.sock bind mount, no group_add, no privileged: true — uses
+# the least-privilege non-privileged flags decided in #60.
+
+services:
+  workspace:
+    init: true
+    ipc: host
+    build:
+      context: src
+    security_opt:
+      - apparmor=unconfined
+      - seccomp=unconfined
+      - systempaths=unconfined
+    devices:
+      - source: /dev/net/tun
+        target: /dev/net/tun
+        permissions: rwm
+    environment:
+      USER_INSTALL_URL: http://nginx/user-install.sh
+      SSH_AUTHORIZED_KEY: ${SSH_AUTHORIZED_KEY:-}
+      SKIP_USER_INSTALL_DOCKER: ${SKIP_USER_INSTALL_DOCKER:-}
+      SKIP_USER_INSTALL_GOLANG: ${SKIP_USER_INSTALL_GOLANG:-1}
+      SKIP_USER_INSTALL_JAVA: ${SKIP_USER_INSTALL_JAVA:-1}
+      SKIP_USER_INSTALL_NODE: ${SKIP_USER_INSTALL_NODE:-1}
+      SKIP_USER_INSTALL_PHP: ${SKIP_USER_INSTALL_PHP:-1}
+      SKIP_USER_INSTALL_RUBY: ${SKIP_USER_INSTALL_RUBY:-1}
+      SKIP_USER_INSTALL_PYTHON: ${SKIP_USER_INSTALL_PYTHON:-1}
+      SKIP_USER_INSTALL_RUST: ${SKIP_USER_INSTALL_RUST:-1}
+      SKIP_USER_INSTALL_CLAUDE: ${SKIP_USER_INSTALL_CLAUDE:-1}
+      SKIP_USER_INSTALL_OPENCODE: ${SKIP_USER_INSTALL_OPENCODE:-1}
+      SKIP_USER_INSTALL_BUN: ${SKIP_USER_INSTALL_BUN:-1}
+      ENTRYPOINT_USER_INSTALL_CHECK: ${ENTRYPOINT_USER_INSTALL_CHECK:-twg}
+    volumes:
+      - type: volume
+        source: nix
+        target: /nix
+    working_dir: /nix/ubuntu
+    ports:
+      - target: 22
+        host_ip: 0.0.0.0
+        protocol: tcp
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/22"]
+      interval: 5s
+      timeout: 5s
+      retries: 120
+      start_period: 15s
+    depends_on:
+      nginx:
+        condition: service_healthy
+
+  nginx:
+    build:
+      context: src
+      dockerfile: ../Dockerfile.nginx
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost/user-install.sh"]
+      interval: 5s
+      timeout: 3s
+      retries: 36
+      start_period: 5s
+
+volumes:
+  nix:

@@ -44,13 +44,15 @@ FROM ubuntu:26.04 AS scratch-root
 ENV BUN_INSTALL="/nix/ubuntu/.local" \
   CARGO_HOME="/nix/ubuntu/.cargo" \
   COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+  DOCKER_HOST="unix:///run/user/1000/docker.sock" \
   RUSTUP_HOME="/nix/ubuntu/.rustup" \
   UV_COMPILE_BYTECODE=1 \
   UV_MALWARE_CHECK=1 \
   UV_MANAGED_PYTHON=1 \
   UV_PREVIEW_FEATURES="python-install-default" \
   UV_PYTHON="3.14" \
-  UV_TORCH_BACKEND="cpu"
+  UV_TORCH_BACKEND="cpu" \
+  XDG_RUNTIME_DIR="/run/user/1000"
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
   --mount=type=cache,target=/var/lib/apt,sharing=locked \
@@ -62,12 +64,20 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     ca-certificates \
     build-essential \
     curl \
+    libcap2-bin \
     openssh-server \
     systemd-standalone-sysusers \
+    uidmap \
     xz-utils \
+  && chmod 0755 /usr/bin/newuidmap /usr/bin/newgidmap \
+  && setcap cap_setuid+ep /usr/bin/newuidmap \
+  && setcap cap_setgid+ep /usr/bin/newgidmap \
   && mkdir --parents --verbose \
     /nix \
     /run/sshd \
+  && install --directory --owner=ubuntu --group=ubuntu --mode=0700 /run/user/1000 \
+  && (grep --quiet '^ubuntu:' /etc/subuid || printf '%s\n' 'ubuntu:100000:65536' >> /etc/subuid) \
+  && (grep --quiet '^ubuntu:' /etc/subgid || printf '%s\n' 'ubuntu:100000:65536' >> /etc/subgid) \
   && mv --verbose /home/ubuntu /nix && \
   chown --recursive ubuntu:ubuntu \
     /nix \
@@ -111,6 +121,9 @@ COPY --link --from=scratch-nix /nix /__SCRATCH__/nix
 
 COPY --link docker-entrypoint.sh /__SCRATCH__/usr/local/bin/docker-entrypoint
 
+# First-party Daemon controller for the embedded rootless Docker daemon.
+COPY --link dockerd-ctl.sh /__SCRATCH__/usr/local/bin/dockerd-ctl
+
 # The Environment mirror the entrypoint runs as ubuntu at every boot.
 COPY --link home-env-mirror.sh /__SCRATCH__/usr/local/bin/home-env-mirror
 
@@ -128,6 +141,7 @@ RUN chown --recursive ubuntu:ubuntu /__SCRATCH__/nix \
   && chmod --recursive go-w /__SCRATCH__/nix/ubuntu/ \
   && chmod --verbose 0755 \
     /__SCRATCH__/usr/local/bin/docker-entrypoint \
+    /__SCRATCH__/usr/local/bin/dockerd-ctl \
     /__SCRATCH__/usr/local/bin/home-env-mirror \
     /__SCRATCH__/etc/profile.d/*
 

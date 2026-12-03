@@ -24,23 +24,12 @@ run_user_install() {
   curl --fail --silent --show-error --location "${USER_INSTALL_URL:-https://raw.githubusercontent.com/andrielson/rtx-workspace/refs/heads/main/src/user-install.sh}" | gosu ubuntu bash
 }
 
-# group_add decorates only the container's own process tree; sshd rebuilds
-# every session's groups from /etc/group (initgroups — UsePAM is off), so
-# without a matching entry there, docker calls from an SSH shell die on
-# EACCES at the socket. The socket's own group is the GID source of truth:
-# it is what the kernel checks, and it needs no compose interpolation.
-ensure_docker_socket_group() {
-  local docker_gid
-
-  # Every stack mounts the socket, but the image must boot without one too —
-  # a missing socket is a no-op, not a boot failure.
-  [[ -S /var/run/docker.sock ]] || return 0
-  docker_gid="$(stat --format=%g /var/run/docker.sock)"
-
-  if ! getent group "${docker_gid}" > /dev/null; then
-    groupadd --gid "${docker_gid}" 'docker-socket'
-  fi
-  usermod --append --groups "${docker_gid}" ubuntu
+ensure_runtime_dir() {
+  # Ephemeral XDG_RUNTIME_DIR for rootless dockerd (socket, PID, state, logs).
+  # Also clear stale PID/socket/state left over by a `docker restart` of the
+  # same container (where /run lives on the writable layer rather than tmpfs).
+  install --directory --owner=ubuntu --group=ubuntu --mode=0700 /run/user/1000
+  rm --force --recursive /run/user/1000/dockerd.pid /run/user/1000/docker.sock /run/user/1000/dockerd-rootless
 }
 
 mirror_user_environment() {
@@ -63,7 +52,7 @@ main() {
 
   local user_install_check
 
-  ensure_docker_socket_group
+  ensure_runtime_dir
   mirror_user_environment
 
   # The bootstrap sentinel: the command whose presence marks the volume as

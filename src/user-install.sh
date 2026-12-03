@@ -331,7 +331,7 @@ install_nix_profile() {
     nixpkgs#zstd
   )
 
-  bundle_packages DOCKER nixpkgs#docker-client
+  bundle_packages DOCKER nixpkgs#docker
   bundle_packages GOLANG nixpkgs#go
   # gradle_9, not gradle: the pinned registry carries both majors side by
   # side (the default attribute follows the 8 line), and this workspace
