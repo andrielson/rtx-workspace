@@ -122,9 +122,13 @@ describe('Dockerfile', () => {
   })
 
   describe('retired toolchains and managers', () => {
-    // command -v returns non-zero when the command is absent, which would
-    // throw inside execInWorkspace; `|| true` keeps the empty string as the
-    // assertion input.
+    // None of these resolve in the bare image: every toolchain and its
+    // manager arrive with the default Nix profile at first boot — Docker
+    // included, dockerd and dockerd-rootless beside its client in the
+    // docker Bundle — and sudo is retired outright. command -v returns
+    // non-zero when the command is absent, which would throw inside
+    // execInWorkspace; `|| true` keeps the empty string as the assertion
+    // input.
     test.each([
       'rustup',
       'rustc',
@@ -133,6 +137,8 @@ describe('Dockerfile', () => {
       'bun',
       'bunx',
       'docker',
+      'dockerd',
+      'dockerd-rootless',
       'shellcheck',
       'shfmt',
       'brew',
@@ -164,15 +170,23 @@ describe('Dockerfile', () => {
     // knobs. COREPACK_ENABLE_DOWNLOAD_PROMPT rides the same reasoning:
     // corepack downloads its package managers outside the store too, and
     // the prompt must stay off so a first download never blocks a
-    // non-TTY shell.
+    // non-TTY shell. XDG_RUNTIME_DIR and DOCKER_HOST are baked for the
+    // same user-independent reason: the rootless daemon's runtime
+    // directory and socket are fixed properties of the image (ubuntu is
+    // uid 1000), so every surface — the Environment mirror's projection
+    // and a bare docker exec alike — reaches the daemon with no
+    // per-surface wiring, while a Compose environment: override still
+    // wins over both.
     test.each([
       ['COREPACK_ENABLE_DOWNLOAD_PROMPT', '0'],
+      ['DOCKER_HOST', 'unix:///run/user/1000/docker.sock'],
       ['UV_COMPILE_BYTECODE', '1'],
       ['UV_MALWARE_CHECK', '1'],
       ['UV_MANAGED_PYTHON', '1'],
       ['UV_PREVIEW_FEATURES', 'python-install-default'],
       ['UV_PYTHON', '3.14'],
       ['UV_TORCH_BACKEND', 'cpu'],
+      ['XDG_RUNTIME_DIR', '/run/user/1000'],
     ])('%s keeps its default', async (name, expected) => {
       expect(await execInWorkspace(`printenv ${name}`)).toBe(expected)
     })
@@ -337,6 +351,62 @@ describe('Dockerfile', () => {
         await $`docker rm --force --volumes ${skipContainer}`.nothrow().quiet()
       }
     }, 60_000)
+
+    test('the entrypoint repairs a degraded runtime directory', async () => {
+      const repairContainer = `${project}-runtime-repair`
+      // Defensive teardown first: a failed prior run may have left it behind.
+      await $`docker rm --force --volumes ${repairContainer}`.nothrow().quiet()
+
+      // The damage a same-container restart leaves behind (where /run sits
+      // on the writable layer rather than a tmpfs): the runtime directory
+      // with the wrong owner and mode, the stale daemon files — PID file,
+      // socket, rootlesskit state directory — and the daemon log the
+      // repair must keep. The real entrypoint is exec'd after planting, so
+      // the boot itself does the repair: no arguments, so main runs; no
+      // deps, so nginx is absent — the skip keeps the boot from waiting
+      // on it.
+      const plantDamage = `mkdir --parents /run/user/1000
+        printf '%s\\n' 999999 > /run/user/1000/dockerd.pid
+        touch /run/user/1000/docker.sock
+        mkdir --parents /run/user/1000/dockerd-rootless
+        printf '%s\\n' 'level=info msg=stale-daemon-log' > /run/user/1000/dockerd.log
+        chown root:root /run/user/1000
+        chmod 0755 /run/user/1000
+        exec docker-entrypoint`
+
+      await $`${compose} run --detach --name ${repairContainer} --no-deps --entrypoint bash --env SKIP_USER_INSTALL=1 workspace -c ${plantDamage}`
+        .env(env)
+        .quiet()
+
+      try {
+        // Poll until sshd answers inside the container (the same probe the
+        // Tests stack's healthcheck uses); sshd only comes up once the
+        // entrypoint's boot — and its repair — has run. bash has no long
+        // form for -c, and nothrow() resolves the exit code instead of
+        // throwing on a failed probe.
+        const probe = 'exec 3<>/dev/tcp/127.0.0.1/22'
+        const probeOk = async () =>
+          (await $`docker exec ${repairContainer} bash -c ${probe}`.nothrow().quiet()).exitCode === 0
+        const deadline = Date.now() + 30_000
+        while (!(await probeOk())) {
+          if (Date.now() > deadline) throw new Error(`sshd never came up in ${repairContainer}`)
+          await Bun.sleep(1_000)
+        }
+
+        // The repaired state, asserted from outside: owner and mode
+        // re-asserted, the stale daemon files gone, the daemon log kept
+        // whole. bash -c because stat/ls run one at a time otherwise; the
+        // runtime directory must hold nothing but the log.
+        const inRepair = async (script: string) =>
+          $`docker exec ${repairContainer} bash -c ${script}`.text().then((stdout) => stdout.trim())
+        expect(await inRepair('stat --format=%U:%G /run/user/1000')).toBe('ubuntu:ubuntu')
+        expect(await inRepair('stat --format=%a /run/user/1000')).toBe('700')
+        expect(await inRepair('ls --almost-all /run/user/1000')).toBe('dockerd.log')
+        expect(await inRepair('cat /run/user/1000/dockerd.log')).toContain('msg=stale-daemon-log')
+      } finally {
+        await $`docker rm --force --volumes ${repairContainer}`.nothrow().quiet()
+      }
+    }, 60_000)
   })
 
   // Binary names differ from their apt packages: openssh-server is sshd.
@@ -357,6 +427,58 @@ describe('Dockerfile', () => {
         expect(await execInWorkspace(`dpkg-query --show ${pkg}`)).toMatch(new RegExp(`^${pkg}(:\\S+)?\\s`))
       },
     )
+  })
+
+  // The rootless Docker prerequisites: inert until first boot installs the
+  // daemon through the docker Bundle, yet everything the Embedded daemon
+  // needs that the read-only Nix store could never carry — setuid or
+  // file-capability binaries (uidmap's helpers, demoted to file
+  // capabilities below), the subordinate ID ranges those helpers map the
+  // nested containers into, and a writable runtime directory for the
+  // daemon's socket, PID file and state.
+  describe('rootless Docker prerequisites', () => {
+    test.each(['uidmap', 'libcap2-bin'])('package %s is installed', async (pkg) => {
+      // dpkg-query exits non-zero (and throws here) when the package is
+      // absent, so resolving at all is the check; the arch qualifier
+      // (:amd64/:arm64) rides along in the package column.
+      expect(await execInWorkspace(`dpkg-query --show ${pkg}`)).toMatch(new RegExp(`^${pkg}(:\\S+)?\\s`))
+    })
+
+    // Ubuntu ships both helpers 4755 (setuid-root); the image demotes them
+    // to plain 0755. Inside a non-privileged container a setuid-root
+    // helper fails with EPERM (it runs as euid 0, not as the user
+    // namespace's owner), while the converted pair runs as ubuntu holding
+    // only CAP_SETUID/CAP_SETGID — both already in Docker's default
+    // capability set, which is why neither privileged: true nor cap_add
+    // is ever needed.
+    test.each(['newuidmap', 'newgidmap'])('%s is mode 755 with no setuid bit', async (binary) => {
+      expect(await execInWorkspace(`stat --format=%a /usr/bin/${binary}`)).toBe('755')
+    })
+
+    test.each([
+      ['/usr/bin/newuidmap', 'cap_setuid=ep'],
+      ['/usr/bin/newgidmap', 'cap_setgid=ep'],
+    ])('%s carries %s as a file capability', async (binary, capability) => {
+      // getcap prints "<path> <capability>" for a file that carries one.
+      expect(await execInWorkspace(`getcap ${binary}`)).toBe(`${binary} ${capability}`)
+    })
+
+    // Rootlesskit maps the nested containers' UIDs/GIDs from ubuntu's
+    // 65,536-ID subordinate range; the base image ships the line already,
+    // so the image's guarded provisioning must never append a duplicate —
+    // exactly one line, not merely a present one.
+    test.each(['/etc/subuid', '/etc/subgid'])('%s carries exactly one ubuntu line', async (file) => {
+      expect(await execInWorkspace(`grep --count '^ubuntu:' ${file}`)).toBe('1')
+      expect(await execInWorkspace(`grep '^ubuntu:' ${file}`)).toBe('ubuntu:100000:65536')
+    })
+
+    // The daemon's runtime directory (the baked XDG_RUNTIME_DIR): ubuntu's
+    // own, closed to everyone else — the socket, PID file and rootlesskit
+    // state directory live there.
+    test('/run/user/1000 is ubuntu-owned with mode 700', async () => {
+      expect(await execInWorkspace('stat --format=%U:%G /run/user/1000')).toBe('ubuntu:ubuntu')
+      expect(await execInWorkspace('stat --format=%a /run/user/1000')).toBe('700')
+    })
   })
 })
 

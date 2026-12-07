@@ -31,8 +31,23 @@ FROM scratch-${TARGETARCH} AS scratch-target-arch
 # installs such as `go install` (gcc), with libatomic1 riding along
 # transitively — vendor binaries still link it, while Nix binaries are
 # self-contained via store RPATHs. xz-utils extracts the Nix release tarball
-# during the build. The everyday utilities and toolchains arrive with the
-# default Nix profile on first boot.
+# during the build. The rootless Docker prerequisites ride the same apt
+# baseline because the read-only Nix store can carry neither a setuid bit
+# nor a file capability, so uidmap cannot ride the docker Bundle: uidmap
+# brings the newuidmap/newgidmap helpers rootlesskit needs, and libcap2-bin
+# ships the setcap that demotes both from Ubuntu's setuid-root 4755 to file
+# capabilities — inside a non-privileged container a setuid-root helper
+# fails with EPERM (it would run as euid 0, not as the user namespace's
+# owner), while the converted pair runs as ubuntu holding only
+# CAP_SETUID/CAP_SETGID, both already in Docker's default capability set,
+# which is why no privileged: true and no cap_add is ever needed. The
+# daemon's runtime directory (the XDG_RUNTIME_DIR below) is created owned
+# by ubuntu and closed to everyone else — its socket, PID file and
+# rootlesskit state live there; the subordinate ID lines the helpers map
+# the nested containers through are provisioned guarded, the base image
+# shipping them already, so a rebuild never appends a duplicate. The
+# everyday utilities and toolchains arrive with the default Nix profile on
+# first boot.
 FROM ubuntu:26.04 AS scratch-root
 
 # The UV_* knobs stay baked: uv keeps installing through its official
@@ -41,16 +56,24 @@ FROM ubuntu:26.04 AS scratch-root
 # same reason: corepack downloads its package managers outside the store
 # too, and a first download must never block a non-TTY shell (the coding
 # agents' Bash tools, the tty-less first boot) on the Y/n confirmation.
+# XDG_RUNTIME_DIR and DOCKER_HOST are baked for the same reason: the
+# rootless daemon's runtime directory and socket are fixed properties of
+# the image (ubuntu is uid 1000), so every surface — the Environment
+# mirror's projection and a bare docker exec alike — reaches the daemon
+# with no per-surface wiring, while a Compose environment: override still
+# wins over both.
 ENV BUN_INSTALL="/nix/ubuntu/.local" \
   CARGO_HOME="/nix/ubuntu/.cargo" \
   COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+  DOCKER_HOST="unix:///run/user/1000/docker.sock" \
   RUSTUP_HOME="/nix/ubuntu/.rustup" \
   UV_COMPILE_BYTECODE=1 \
   UV_MALWARE_CHECK=1 \
   UV_MANAGED_PYTHON=1 \
   UV_PREVIEW_FEATURES="python-install-default" \
   UV_PYTHON="3.14" \
-  UV_TORCH_BACKEND="cpu"
+  UV_TORCH_BACKEND="cpu" \
+  XDG_RUNTIME_DIR="/run/user/1000"
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
   --mount=type=cache,target=/var/lib/apt,sharing=locked \
@@ -62,12 +85,20 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     ca-certificates \
     build-essential \
     curl \
+    libcap2-bin \
     openssh-server \
     systemd-standalone-sysusers \
+    uidmap \
     xz-utils \
+  && chmod 0755 /usr/bin/newuidmap /usr/bin/newgidmap \
+  && setcap cap_setuid+ep /usr/bin/newuidmap \
+  && setcap cap_setgid+ep /usr/bin/newgidmap \
   && mkdir --parents --verbose \
     /nix \
     /run/sshd \
+  && install --directory --owner=ubuntu --group=ubuntu --mode=0700 /run/user/1000 \
+  && (grep --quiet '^ubuntu:' /etc/subuid || printf '%s\n' 'ubuntu:100000:65536' >> /etc/subuid) \
+  && (grep --quiet '^ubuntu:' /etc/subgid || printf '%s\n' 'ubuntu:100000:65536' >> /etc/subgid) \
   && mv --verbose /home/ubuntu /nix && \
   chown --recursive ubuntu:ubuntu \
     /nix \
