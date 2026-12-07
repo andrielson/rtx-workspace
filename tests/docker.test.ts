@@ -1598,8 +1598,9 @@ describe('user-install', () => {
 
       // The recreate brought a new container with a new published port; the
       // SSH assertion below needs today's mapping, not the first boot's.
+      // The binding stays on the loopback the harness pins at first boot.
       const republished = (await $`${compose} port workspace 22`.env(recreateEnv).text()).trim()
-      expect(republished).toMatch(/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/)
+      expect(republished).toMatch(/^127\.0\.0\.1:\d+$/)
       sshPort = republished.split(':')[1] ?? ''
 
       // The new container's logs cover its whole life, so no --since: the
@@ -1651,9 +1652,10 @@ describe('user-install', () => {
 
         // The recreate brought a new container with a new published port;
         // refresh it here so anything after this block that needs the SSH
-        // surface reads today's mapping, not the first boot's.
+        // surface reads today's mapping, not the first boot's. The binding
+        // stays on the loopback the harness pins at first boot.
         const republished = (await $`${compose} port workspace 22`.env(stackEnv).text()).trim()
-        expect(republished).toMatch(/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/)
+        expect(republished).toMatch(/^127\.0\.0\.1:\d+$/)
         sshPort = republished.split(':')[1] ?? ''
 
         // The fresh container's runtime directory starts clean — nothing in
