@@ -43,9 +43,10 @@ const fnmBin = (name: string) => new RegExp(`^/run/user/1000/fnm_multishells/\\S
 
 // The double-nesting gate, decided once at load: a suite run from inside a
 // workspace talks to the rootless Embedded daemon, and a rootless daemon
-// cannot host a nested one (the inner /etc/subuid range lies outside the
-// outer user namespace's mapped range — newuidmap fails), so the
-// Embedded-daemon tests can only run where the serving daemon is rootful.
+// cannot host an Embedded daemon inside its own containers (the inner
+// /etc/subuid range lies outside the outer user namespace's mapped range —
+// newuidmap fails), so the Embedded-daemon tests can only run where the
+// serving daemon is rootful.
 // One docker info probe decides; the template rides a variable because Bun
 // Shell would read the braces as its own expansion syntax. When the serving
 // daemon reports rootless, exactly the Embedded-daemon tests skip with the
@@ -1203,7 +1204,7 @@ describe('user-install', () => {
 
   // The Embedded daemon's tracer bullet — the thinnest complete path
   // through every layer. The daemon must be off after boot (strictly
-  // on-demand), `dockerd-ctl start` brings it up, and the nested daemon —
+  // on-demand), `dockerd-ctl start` brings it up, and the Embedded daemon —
   // sharing the workspace's filesystem — resolves **relative** bind mounts
   // from /nix/ubuntu, which is exactly what the retired host socket could
   // never do: a nested `docker run` reads a workspace file and the
@@ -1808,8 +1809,8 @@ describe('user-install', () => {
     // the skip still set in the environment. To keep the boot short, every
     // other skippable bundle is off too: the always-on linux bundle is all
     // this case needs. Gated like the other Embedded-daemon checks: a
-    // rootless serving daemon cannot host the nested one this case ends by
-    // starting.
+    // rootless serving daemon cannot host the Embedded daemon this case
+    // ends by starting.
     test.skipIf(servingDaemonRootless)(
       'SKIP_USER_INSTALL_DOCKER=1 skips the docker bundle and a later manual install still works',
       async () => {

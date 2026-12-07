@@ -40,8 +40,8 @@ passthrough is gone
 - On an **Ubuntu 24.04 or newer host**, a local suite run needs
   `kernel.apparmor_restrict_unprivileged_userns=0`
   (`sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0`):
-  the kernel moves every unprivileged user-namespace creation — the nested
-  rootless daemon's included — into a denying AppArmor profile, and neither
+  the kernel moves every unprivileged user-namespace creation — the
+  Embedded daemon's included — into a denying AppArmor profile, and neither
   the Runtime posture's `apparmor=unconfined` nor `privileged: true`
   bypasses it. CI lowers the sysctl in a workflow step.
 - **openssl** (1.1.1+) and **curl** — the Bootstrap script's unit tests
@@ -333,10 +333,11 @@ and [ADR 0007](docs/adr/0007-standalone-tests-compose-symlink-context.md)).
 
 Where the suite runs matters. Started from inside a workspace, the serving
 daemon is the rootless Embedded daemon itself — bring it up with
-`dockerd-ctl start` first — and a rootless daemon cannot host a nested one
-(the inner subordinate-ID range lies outside the outer user namespace's
-mapped range), so exactly the Embedded-daemon tests skip with a printed
-reason and everything else runs; with `CI` set, the same condition throws
+`dockerd-ctl start` first — and a rootless daemon cannot host an Embedded
+daemon inside its own containers (the inner subordinate-ID range lies
+outside the outer user namespace's mapped range), so exactly the
+Embedded-daemon tests skip with a printed reason and everything else runs;
+with `CI` set, the same condition throws
 instead, so the gate of record can never silently drop them. A runner that
 reaches a host daemon through a mounted socket is not a supported place
 for the suite's SSH half
