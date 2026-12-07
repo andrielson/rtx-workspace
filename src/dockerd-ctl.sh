@@ -107,6 +107,11 @@ require_binaries() {
 cleanup_stale_state() {
   # Whatever a dead daemon left behind must not survive into the new launch:
   # a stale socket or state directory would confuse rootlesskit at startup.
+  # The three names below are the start-time twin of the entrypoint's
+  # ensure_runtime_dir, which removes the same three at boot time: two
+  # scripts, two users (ubuntu here, root there), two lifecycles, one list
+  # of names — a change to one list is a change to both, and the other
+  # script's comment says so too.
   rm --force --recursive "${PID_FILE}" "${STATE_DIR}" "${SOCKET_PATH}"
 }
 

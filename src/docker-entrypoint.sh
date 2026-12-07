@@ -30,7 +30,11 @@ run_user_install() {
 # tmpfs, so the boot re-asserts the owner and mode and clears the stale
 # daemon files a restart would leave behind — the PID file, the socket
 # and the rootlesskit state directory. The daemon log stays: the one file
-# worth carrying across boots.
+# worth carrying across boots. The three names below are the boot-time
+# twin of the Daemon controller's cleanup_stale_state, which removes the
+# same three at daemon-start time: two scripts, two users (root here,
+# ubuntu there), two lifecycles, one list of names — a change to one list
+# is a change to both, and the other script's comment says so too.
 ensure_runtime_dir() {
   install --directory --owner=ubuntu --group=ubuntu --mode=0700 /run/user/1000
   rm --force --recursive /run/user/1000/dockerd.pid /run/user/1000/docker.sock /run/user/1000/dockerd-rootless
