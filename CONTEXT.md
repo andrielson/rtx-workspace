@@ -1,6 +1,6 @@
 # rtx-workspace
 
-A container-based remote development workspace: one GPU-enabled Linux container the developer SSHes into, which fetches first-boot install assets from an nginx sibling. This context covers how the image and its Tests stack are described.
+A container-based remote development workspace: one Linux container the developer SSHes into, which fetches first-boot install assets from an nginx sibling. This context covers how the image and its Tests stack are described.
 
 ## Language
 
@@ -9,7 +9,7 @@ The compose file under `tests/`; declared in full (no extends) with a throwaway 
 _Avoid_: test compose, CI stack
 
 **Web root**:
-The nginx document root (`/usr/share/nginx/html/`) from which workspaces fetch the Bootstrap script at first boot; in-repo, the Tests stack's baked nginx image is the only mechanism that populates it (bind sources resolve daemon-side, where the repo's `/nix` volume paths do not exist) — any real deployment provides its own server.
+The nginx document root (`/usr/share/nginx/html/`) from which workspaces fetch the Bootstrap script at first boot; in-repo, the Tests stack's baked nginx image is the only mechanism that populates it (a build context, unlike a bind, works wherever the suite's daemon runs — ADR 0004) — any real deployment provides its own server.
 _Avoid_: static files, www
 
 **Bootstrap script**:

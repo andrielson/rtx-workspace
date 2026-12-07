@@ -87,3 +87,7 @@ script, Web root — change in that effort, not before.
   unprivileged user namespaces that a default Docker container's seccomp
   profile denies — the vendor binary itself is static and runs bare (only
   the beta `acli rovodev` component loses its bundled FHS libraries).
+- 2026-12-07: GPU boots are gone — GPU passthrough was deprecated with the
+  embedded rootless daemon ([ADR 0012](0012-deprecate-gpu-passthrough.md)) —
+  so `cpu` is now simply the default, with no per-run override left to
+  make.
