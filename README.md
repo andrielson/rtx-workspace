@@ -1,14 +1,26 @@
 # rtx-workspace
 
-A GPU-capable remote development workspace delivered as a Docker image: one
-Linux container you SSH into for day-to-day work (the **workspace**). The
-image bakes Nix — the package manager — and nothing else tool-wise: every
-toolchain and everyday utility arrives on first boot when the Bootstrap
-script installs the default Nix profile, so a fresh `/nix` volume becomes a
-fully equipped environment on its own. At first boot the entrypoint waits
-for an nginx sibling serving that Bootstrap script; running a deployment is
-outside this repository's scope — the Tests stack below builds and proves
-the image.
+A container-based remote development workspace delivered as a Docker image:
+one Linux container you SSH into for day-to-day work (the **workspace**),
+running its own rootless Docker daemon — the **Embedded daemon** — on the
+workspace's single `/nix` volume instead of talking to a host daemon
+through a mounted socket (the reasoning is recorded in
+[ADR 0011](docs/adr/0011-replace-the-docker-socket-mount-with-an-embedded-rootless-docker-daemon.md)).
+The image bakes Nix — the package manager — and nothing else tool-wise:
+every toolchain and everyday utility arrives on first boot when the
+Bootstrap script installs the default Nix profile, so a fresh `/nix` volume
+becomes a fully equipped environment on its own. At first boot the
+entrypoint waits for an nginx sibling serving that Bootstrap script;
+running a deployment is outside this repository's scope — the Tests stack
+below builds and proves the image.
+
+The next release is **2.0.0** — the repository's first major — because the
+embedded daemon breaks on three axes: every deployment's Compose file must
+declare the [Runtime posture](#running-the-image) in place of the host
+Docker socket, `docker` on a pre-2.0 `/nix` volume stops working (the old
+bundle installed only a client, with no daemon behind it), and GPU
+passthrough is gone
+([ADR 0012](docs/adr/0012-deprecate-gpu-passthrough.md)).
 
 ## Prerequisites
 
@@ -22,8 +34,16 @@ the image.
   binary: it goes through Prettier and `prettier-plugin-sh`.
 - **openssh-client** — the test suite's real-SSH assertions (`ssh` and
   `ssh-keygen`) log into the Tests stack through a throwaway generated key
-  and a random published port (on every interface, so the suite also runs
-  from inside a workspace).
+  and a random published port bound to the host's loopback (the reasoning
+  is recorded in
+  [ADR 0013](docs/adr/0013-publish-the-tests-stacks-ssh-surface-on-loopback.md)).
+- On an **Ubuntu 24.04 or newer host**, a local suite run needs
+  `kernel.apparmor_restrict_unprivileged_userns=0`
+  (`sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0`):
+  the kernel moves every unprivileged user-namespace creation — the nested
+  rootless daemon's included — into a denying AppArmor profile, and neither
+  the Runtime posture's `apparmor=unconfined` nor `privileged: true`
+  bypasses it. CI lowers the sysctl in a workflow step.
 - **openssl** (1.1.1+) and **curl** — the Bootstrap script's unit tests
   stand up a loopback HTTPS stand-in for a vendor endpoint (throwaway
   self-signed certificate) and drive the real curl wrapper against it.
@@ -52,10 +72,11 @@ Nix itself as the only tool-side content (the reasoning is recorded in
   needs — `openssh-server`, `curl` (the entrypoint fetches the Bootstrap
   script from the Web root before any profile exists), `ca-certificates`,
   `systemd-standalone-sysusers`, `xz-utils` (the Nix tarball is xz-compressed
-  and extracted during the build), and `build-essential` — compilation-based
+  and extracted during the build), `build-essential` — compilation-based
   installs such as `go install` need gcc, and `libatomic1` rides along
   transitively through it (vendor binaries still link it; Nix binaries are
-  self-contained via store RPATHs);
+  self-contained via store RPATHs) — and `uidmap` with `libcap2-bin`, the
+  rootless Docker prerequisites described below;
 - installs Nix from the pinned official release tarball (2.35.2),
   single-user as `ubuntu` — no channel, no daemon, flakes enabled,
   `sandbox = false` — with the home moved to `/nix/ubuntu` so a single
@@ -79,21 +100,37 @@ Nix itself as the only tool-side content (the reasoning is recorded in
   back to — a value the User environment file projects from the container
   environment overrides either one;
 - copies `gosu` (from `tianon/gosu`) into `/usr/local/bin` and drops
-  configuration into place: `docker-entrypoint`, `home-env-mirror` (the
-  Environment mirror), the `01-home-bash-env.sh` Env loader and
-  `sshd_config_ubuntu`. The `ubuntu` user's password is locked — access is
-  SSH-key only — and there is no sudo anywhere in the image;
+  configuration into place: `docker-entrypoint`, `dockerd-ctl` (the Daemon
+  controller), `home-env-mirror` (the Environment mirror), the
+  `01-home-bash-env.sh` Env loader and `sshd_config_ubuntu`. The `ubuntu`
+  user's password is locked — access is SSH-key only — and there is no sudo
+  anywhere in the image;
 - declares `VOLUME /nix` and runs as `ENTRYPOINT ["docker-entrypoint"]` with
   no `CMD`: invoked without arguments the entrypoint boots the workspace and
   ends in the foreground sshd; invoked with arguments it `exec`s them
   directly, so a one-off `docker run rtx-workspace <cmd>` skips the boot
-  flow (socket-group setup, nginx wait, provisioning) entirely.
+  flow (the runtime-directory repair, the nginx wait, provisioning)
+  entirely.
 
-On every boot `src/docker-entrypoint.sh` also enrolls `ubuntu` in a group
-matching the mounted Docker socket's GID, creating the group when the image
-carries none: SSH sessions rebuild their groups from `/etc/group`, which
-compose's `group_add` grant never reaches, so without this the socket would
-deny every docker call made from a login shell.
+The image also carries the rootless Docker prerequisites the **Embedded
+daemon** needs, inert until first boot installs the daemon itself through
+the `docker` Bundle (the reasoning is recorded in
+[ADR 0011](docs/adr/0011-replace-the-docker-socket-mount-with-an-embedded-rootless-docker-daemon.md)):
+the `uidmap` helpers `newuidmap`/`newgidmap` demoted from Ubuntu's
+setuid-root `4755` to plain executables with file capabilities (inside a
+non-privileged container a setuid-root helper fails, while the converted
+pair runs as `ubuntu` holding only capabilities Docker's default set
+already carries, which is why no `privileged: true` and no `cap_add` is
+ever needed), the subordinate-ID ranges those helpers map nested
+containers through, a writable `/run/user/1000` runtime directory, and the
+baked `XDG_RUNTIME_DIR`/`DOCKER_HOST` variables that let `docker` reach the
+daemon from every shell surface, a bare `docker exec` included. The Daemon
+controller sits beside them on `PATH`, starting, stopping and inspecting
+the daemon on demand (see [Running the image](#running-the-image)). On
+every boot the entrypoint re-asserts the runtime directory's owner and mode
+and clears the stale daemon files a same-container `docker restart` leaves
+behind there — the PID file, the socket and the rootlesskit state
+directory; the daemon log is kept.
 
 At every boot it first runs `home-env-mirror` — the **Environment mirror** —
 regenerating `~/.bash_env` (the **User environment file**) as a one-way
@@ -152,7 +189,7 @@ the default sentinel's own bundle):
 | Bundle     | Skip variable                  | Delivers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | ---------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `linux`    | — (always on)                  | the everyday utilities (ripgrep, jq, yq under the attr `yq-go`, shellcheck, tmux, ffmpeg, glab — the GitLab CLI, grpcurl, …) plus the Atlassian CLI (`acli`, the one unfree profile add), git's external runtime dependencies (`less` as the default pager, `man-db` as the man reader, and the already-listed nano wired as git's editor through the Env loader's `EDITOR` export), the Atlassian TWG CLI (`twg`), and the git/gh configuration, SSH-key setup and bash-completion wiring every other bundle leans on |
-| `docker`   | `SKIP_USER_INSTALL_DOCKER=1`   | the docker CLI (compose plugin included)                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `docker`   | `SKIP_USER_INSTALL_DOCKER=1`   | Docker Engine in rootless mode — the CLI with the compose and buildx plugins, `dockerd-rootless` and its runtime (the **Embedded daemon** runs it, started on demand through `dockerd-ctl`)                                                                                                                                                                                                                                                                                                                            |
 | `golang`   | `SKIP_USER_INSTALL_GOLANG=1`   | Go                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `java`     | `SKIP_USER_INSTALL_JAVA=1`     | GraalVM CE, Gradle 9 (the `gradle_9` attr), Kotlin, Maven, Quarkus, Scala                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `node`     | `SKIP_USER_INSTALL_NODE=1`     | fnm, the Node.js LTS it manages, and corepack's pnpm and yarn (shims enabled, both pre-installed as the global defaults)                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -172,8 +209,9 @@ is what a changed bundle configuration needs.
 
 Seven **carve-outs** stay outside the read-only Nix store, each through its
 bundle's install step: uv (the `python` bundle — the `UV_*` knobs are baked into
-the image, with `UV_TORCH_BACKEND=cpu` as the default — CPU torch wheels
-suit the common GPU-less case; override the env for CUDA), the
+the image, with `UV_TORCH_BACKEND=cpu` as the default — CPU torch wheels;
+GPU passthrough is deprecated, the reasoning recorded in
+[ADR 0012](docs/adr/0012-deprecate-gpu-passthrough.md)), the
 self-updating agent CLIs Claude Code and OpenCode (`claude`, `opencode` —
 they rewrite their own binary), Node via fnm (`node`: `fnm install --lts`
 with `lts-latest` as the default, wired interactive-only into `~/.bashrc`
@@ -219,14 +257,56 @@ Build the image:
 docker build --tag rtx-workspace:latest src
 ```
 
-Running a deployment is out of the repository's scope. One runtime fact
-matters when wiring your own: on first boot the entrypoint waits for an
-nginx sibling serving the Bootstrap script before provisioning starts
-(`SKIP_USER_INSTALL=1` skips that wait).
+### Running the image
+
+Running a deployment is out of the repository's scope; when wiring your own
+stack, the outer container needs exactly the **Runtime posture** — the
+three unconfined profiles and the TUN device, and nothing more. No
+`privileged: true` (neither needed nor recommended: it would hand PID 1
+sshd host-root capabilities and every host device), no `cap_add`, no host
+Docker socket:
+
+```yaml
+security_opt:
+  - apparmor=unconfined
+  - seccomp=unconfined
+  - systempaths=unconfined
+devices:
+  - source: /dev/net/tun
+    target: /dev/net/tun
+    permissions: rwm
+```
+
+On an Ubuntu 24.04 or newer host, also lower the AppArmor user-namespace
+restriction before the workspace starts its daemon:
+`sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0` — the
+host kernel moves every unprivileged user-namespace creation into a denying
+AppArmor profile even inside an unconfined container, and neither
+`apparmor=unconfined` nor `privileged: true` bypasses it. On a kernel older
+than 5.11, add an optional `/dev/fuse` device so the daemon can fall back
+to `fuse-overlayfs`; newer kernels mount overlayfs unprivileged on `/nix`,
+so the default posture carries no FUSE device.
+
+The daemon never starts itself: SSH in and run `dockerd-ctl start` — the
+Daemon controller, which also answers `status`, `logs`, `stop` and
+`restart` — whenever you want Docker; a workspace that never asks pays no
+daemon cost. Its persistent state lives on the single `/nix` volume
+(`/nix/ubuntu/.local/share/docker`), its ephemeral state — socket, PID
+file, log — in `/run/user/1000`, the baked `XDG_RUNTIME_DIR` (where fnm's
+per-session multishell directory also sits now, having moved out of the
+home with the variable). One runtime fact matters regardless of Docker: on
+first boot the entrypoint waits for an nginx sibling serving the Bootstrap
+script before provisioning starts (`SKIP_USER_INSTALL=1` skips that wait).
+
+Standard Railway services cannot run the Embedded daemon — they allow no
+privileged mode, extra capabilities, devices or custom seccomp, run a
+read-only cgroup v2, and mount a plain root-owned disk volume over `/nix`
+— so the platform is unsupported; Railway Sandboxes are a separate VM
+product, not a standard service.
 
 ## Testing
 
-The suite is four Bun test files driven through Bun Shell:
+The suite is five Bun test files driven through Bun Shell:
 
 ```bash
 bun test
@@ -234,19 +314,33 @@ bun test
 
 Bun's test runner is built in — no `test` script needed.
 
-The Docker file (`tests/docker.test.ts`) needs a running Docker daemon,
-`/var/run/docker.sock` (its GID is injected into the Tests stack so the
-container can reach the host daemon) and `openssh-client` on the test host
-(see [Prerequisites](#prerequisites)). Global hooks build the image through
+The Docker file (`tests/docker.test.ts`) needs a running Docker daemon —
+no socket anywhere: the Tests stack runs the workspace on its Runtime
+posture alone, and inside the workspace the Embedded daemon is the daemon
+every command talks to — plus `openssh-client` on the test host (see
+[Prerequisites](#prerequisites)). Its reference environment is a machine
+where a rootful Docker Engine is fully available: CI's `ubuntu-latest`
+runner, which lowers the AppArmor sysctl in a workflow step before the
+suite starts. Global hooks build the image through
 the Tests stack (`build --pull`, so expect a slow first run) and tear the
 whole project down afterwards. Both builds go through the tracked
 `tests/src` symlink: nginx builds from `tests/Dockerfile.nginx` with the
 `src/` context (the Dockerfile outside it), baking the Bootstrap script
-into the image rather than bind-mounting it — bind sources resolve on the
-host, where the paths inside a workspace's `/nix` volume do not exist — so
-the suite also runs from inside a workspace (see
+into the image rather than bind-mounting it — a build context, unlike a
+bind, is independent of where the daemon runs (see
 [ADR 0004](docs/adr/0004-baked-nginx-bootstrap-script-for-tests-stack.md)
 and [ADR 0007](docs/adr/0007-standalone-tests-compose-symlink-context.md)).
+
+Where the suite runs matters. Started from inside a workspace, the serving
+daemon is the rootless Embedded daemon itself — bring it up with
+`dockerd-ctl start` first — and a rootless daemon cannot host a nested one
+(the inner subordinate-ID range lies outside the outer user namespace's
+mapped range), so exactly the Embedded-daemon tests skip with a printed
+reason and everything else runs; with `CI` set, the same condition throws
+instead, so the gate of record can never silently drop them. A runner that
+reaches a host daemon through a mounted socket is not a supported place
+for the suite's SSH half
+([ADR 0013](docs/adr/0013-publish-the-tests-stacks-ssh-surface-on-loopback.md)).
 
 The Tests stack's identity is per worktree: the suite resolves (or, on
 first run, generates and records) a project name
@@ -270,9 +364,14 @@ multiply disk, network and CPU cost — budget accordingly.
   alone delivers before the Bootstrap script ever runs. A one-off workspace
   container (entrypoint replaced by `sleep infinity`, dependencies skipped)
   is probed with `docker compose exec` as the `ubuntu` user (plus one bare
-  `docker exec` for the image-ENV PATH hook) across nine groups — nix,
+  `docker exec` for the image-ENV PATH hook) across eleven groups — nix,
   retired toolchains and managers, environment, env loading, files and
-  permissions, privileges, image config, entrypoint, and system packages.
+  permissions, privileges, image config, entrypoint, system packages,
+  rootless Docker prerequisites (the file-capability `uidmap` helpers, the
+  subordinate-ID lines, the runtime directory), and runtime posture — the
+  last read off `docker inspect`: not privileged, no `cap_add`, the
+  unconfined profiles, no masked paths, `/dev/net/tun`, no host socket, no
+  supplementary group.
 - `describe("user-install")` (in `tests/docker.test.ts`) exercises the full
   first-boot flow through nginx: the Tests stack's `up --wait` gates on the
   sshd healthcheck (which by construction only turns healthy after
@@ -290,13 +389,21 @@ multiply disk, network and CPU cost — budget accordingly.
   bundle gates end to end: one-off containers bootstrap fresh volumes with
   `SKIP_USER_INSTALL_JAVA=1` and `SKIP_USER_INSTALL_RUBY=1` and must land
   every other bundle (golang through the same profile union, bun as the
-  sentinel's own command) while the skipped bundle's tools stay absent.
+  sentinel's own command) while the skipped bundle's tools stay absent —
+  and, with every skippable bundle off at once, `SKIP_USER_INSTALL_DOCKER=1`
+  leaves a workspace the Embedded daemon can still join later: the inert
+  prerequisites stay, `dockerd-ctl start` refuses with the missing-binary
+  message, and one `nix profile add nixpkgs#docker` makes it work, skip
+  variable still set.
 - `describe("SSH surfaces")` (inside `user-install`) proves the remaining
   shell surfaces on the real sshd: the suite generates a throwaway keypair,
   injects the public half through the same `SSH_AUTHORIZED_KEY` env var
-  production uses, and publishes a random port on every interface (a
-  loopback-bound one would be unreachable from inside a workspace —
-  [ADR 0005](docs/adr/0005-tests-stack-ssh-on-all-interfaces.md)) — then
+  production uses, and publishes a random port bound to the host's loopback
+  — wherever the suite runs, the daemon serving it shares the runner's
+  network namespace, so `127.0.0.1` always reaches the port; the suite
+  targets it unconditionally (the reasoning is recorded in
+  [ADR 0013](docs/adr/0013-publish-the-tests-stacks-ssh-surface-on-loopback.md))
+  — then
   asserts that an SSH login shell (`/etc/profile.d`), a bare
   `ssh host <cmd>` (the loader at the top of `/etc/bash.bashrc`, through
   Debian's ssh patch) and a non-interactive `bash -c` under SSH (the
@@ -316,6 +423,23 @@ multiply disk, network and CPU cost — budget accordingly.
   Bootstrap script never re-runs — the stack also comes back with a new
   `MIRROR_PROBE` variable, proving the Environment mirror projects
   container-environment changes onto the SSH surfaces.
+- `describe.skipIf(...)("Embedded daemon")` (inside `user-install`, skipped
+  entirely under a rootless serving daemon) proves the workspace's own
+  daemon end to end on the real SSH surfaces: the daemon reports stopped
+  after boot, `dockerd-ctl start` brings it up and `docker info` answers —
+  rootless, on a native overlay driver, data root
+  `/nix/ubuntu/.local/share/docker`; a nested container reads and writes a
+  relative bind mount from `/nix/ubuntu`, an image is built from a relative
+  context, a `docker compose` service carries one, and a published nested
+  port answers inside the workspace and through an SSH local forward. The
+  controller's whole lifecycle contract is pinned on both SSH surfaces —
+  refuses `root`, idempotent `start` and `stop`, one-line `status`, `logs`,
+  `restart`, and `start` recovering after a `SIGKILL` — and the block leaves
+  two markers behind for the daemon halves of `second boot` and `recreate`
+  (both gated per test beside the pre-existing ones): an image the tests
+  built and a named volume holding a file — a restart stops the daemon and
+  cleans the runtime directory, a recreate keeps both markers on the kept
+  volume, and `dockerd-ctl start` brings the daemon back in either case.
 - `describe("git runtime dependencies")` (inside `user-install`) proves
   git's external runtime dependencies on a provisioned volume: `git
 branch` paging through less under a real pty (`script`), `git help git`
@@ -324,6 +448,20 @@ branch` paging through less under a real pty (`script`), `git help git`
   environment from scratch — git landing on nano through the `EDITOR`
   chain, down to a commit message opened in nano and coming back under a
   pty.
+- `tests/dockerd-ctl.test.ts` unit-tests the Daemon controller itself,
+  Docker-free: the lifted helpers (the PID-file reader, the liveness check
+  behind the PID-reuse guard, the `DOCKER_HOST`/`XDG_RUNTIME_DIR` agreement
+  check, usage) run through their outputs and exit codes, and the failure
+  paths run the real script against stand-in binaries on `PATH` — the
+  `root` refusal, the missing-binary message that names
+  `nix profile add nixpkgs#docker`, `status` over a stale PID file, the
+  refusal when the two Docker variables disagree (while the file-bound
+  `stop` and `logs` still work), and the script's code never inspecting the
+  bundle's skip variable. Its static guards keep the retired
+  Docker-out-of-Docker shape out: the entrypoint names no socket-group
+  helper and no `docker.sock` other than the runtime directory's own (the
+  boot legitimately removes that one as stale daemon state), and the Tests
+  compose file declares no host socket mount and no `group_add`.
 - `tests/user-install.test.ts` unit-tests the Bootstrap script itself,
   Docker-free: the shared curl wrapper every vendor-installer fetch goes
   through is lifted out of the script by name and run against a loopback
@@ -503,7 +641,7 @@ The repository versions ZCode agent tooling alongside the stack itself:
 
 ## Repository map
 
-- `src/` — the main source: Dockerfile, entrypoint, the Environment mirror and Env loader, sshd config, and the Bootstrap script (`user-install.sh`) nginx serves
+- `src/` — the main source: Dockerfile, entrypoint, the Daemon controller (`dockerd-ctl.sh`), the Environment mirror and Env loader, sshd config, and the Bootstrap script (`user-install.sh`) nginx serves
 - `tests/` — the Tests stack and the Bun test suite, plus the tracked `tests/src` symlink both builds use as their context
 - `CONTEXT.md` — the project glossary (canonical vocabulary, e.g. _Tests stack_, _Bootstrap script_, _Image contract_)
 - `docs/adr/` — architecture decision records
