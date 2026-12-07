@@ -24,25 +24,6 @@ run_user_install() {
   curl --fail --silent --show-error --location "${USER_INSTALL_URL:-https://raw.githubusercontent.com/andrielson/rtx-workspace/refs/heads/main/src/user-install.sh}" | gosu ubuntu bash
 }
 
-# group_add decorates only the container's own process tree; sshd rebuilds
-# every session's groups from /etc/group (initgroups — UsePAM is off), so
-# without a matching entry there, docker calls from an SSH shell die on
-# EACCES at the socket. The socket's own group is the GID source of truth:
-# it is what the kernel checks, and it needs no compose interpolation.
-ensure_docker_socket_group() {
-  local docker_gid
-
-  # Every stack mounts the socket, but the image must boot without one too —
-  # a missing socket is a no-op, not a boot failure.
-  [[ -S /var/run/docker.sock ]] || return 0
-  docker_gid="$(stat --format=%g /var/run/docker.sock)"
-
-  if ! getent group "${docker_gid}" > /dev/null; then
-    groupadd --gid "${docker_gid}" 'docker-socket'
-  fi
-  usermod --append --groups "${docker_gid}" ubuntu
-}
-
 # The rootless daemon's runtime directory (the image's baked
 # XDG_RUNTIME_DIR): the image creates it at build time, but a
 # same-container restart keeps /run on the writable layer rather than a
@@ -75,7 +56,6 @@ main() {
 
   local user_install_check
 
-  ensure_docker_socket_group
   ensure_runtime_dir
   mirror_user_environment
 
@@ -107,10 +87,9 @@ main() {
 }
 
 # Arguments replace the boot flow entirely: a one-off container runs its
-# command directly — no root requirement, no socket-group setup, no
-# runtime-directory repair, no nginx wait, no provisioning. exec never
-# returns, so main is reached only when the entrypoint was invoked with
-# zero arguments.
+# command directly — no root requirement, no runtime-directory repair, no
+# nginx wait, no provisioning. exec never returns, so main is reached only
+# when the entrypoint was invoked with zero arguments.
 if [[ $# -gt 0 ]]; then
   exec "$@"
 fi

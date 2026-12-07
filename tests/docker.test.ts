@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { $ } from 'bun'
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -20,14 +20,12 @@ console.log(`Tests stack project: ${project}`)
 // the Tests compose file plus the shared project name. Bun Shell expands an
 // interpolated array into separate arguments.
 const compose = ['docker', 'compose', '--file', 'tests/docker-compose.yml', '--project-name', project]
-// The Tests compose file lives under tests/, so compose would look for its
-// interpolation .env there (the identity record above) — inject the
-// socket's real GID through the process env instead (it wins over any .env
-// file).
-const env = {
-  ...process.env,
-  DOCKER_GID: String(statSync('/var/run/docker.sock').gid),
-}
+// The environment every stack command carries: the process's own,
+// unchanged — compose reads its interpolation variables (the suite's
+// throwaway SSH key, the mirror probe) from the invoking environment.
+// The host socket left with Docker-out-of-Docker, so nothing needs
+// injecting here anymore.
+const env = { ...process.env }
 
 // The Bootstrap script's distinctive first log line (install_nix_profile in
 // user-install.sh) — its absence proves a boot skipped provisioning.
@@ -535,8 +533,8 @@ describe('Dockerfile', () => {
   // The Runtime posture: the exact outer-container grants the Embedded
   // daemon needs, read off the one-off container this block already runs
   // (a compose run of the workspace service, so it carries exactly what the
-  // Tests stack declares). The negative assertions — no host socket mount,
-  // no GroupAdd — belong to the ticket that removes them.
+  // Tests stack declares) — and the negatives that keep the retired
+  // Docker-out-of-Docker shape out: no host socket mount, no GroupAdd.
   describe('runtime posture', () => {
     const inspectHostConfig = async (field: string) => {
       const template = `{{json .HostConfig.${field}}}`
@@ -566,6 +564,27 @@ describe('Dockerfile', () => {
     test('/dev/net/tun is among the devices', async () => {
       const devices = (await inspectHostConfig('Devices')) as Array<{ PathOnHost: string }>
       expect(devices.some((device) => device.PathOnHost === '/dev/net/tun')).toBe(true)
+    })
+
+    // The host socket bind was the Docker-out-of-Docker channel; with the
+    // Embedded daemon the only mounts left are the stack's own (the nix
+    // volume), so the socket must not reappear among them.
+    test('no host Docker socket is mounted', async () => {
+      // The template rides a variable, like every inspect above: Bun Shell
+      // would read the literal braces as its own expansion syntax.
+      const template = '{{json .Mounts}}'
+      const mounts = JSON.parse(await $`docker inspect --format ${template} ${container}`.text()) as Array<{
+        Destination: string
+      }>
+      expect(mounts.some((mount) => mount.Destination === '/var/run/docker.sock')).toBe(false)
+    })
+
+    test('no supplementary group is added to the container', async () => {
+      // The GroupAdd grant existed to reach the host socket's GID; with the
+      // socket gone it has no reason to come back. An unset GroupAdd reads
+      // as null through the JSON template — either unset or empty means no
+      // group joins the container's process tree.
+      expect((await inspectHostConfig('GroupAdd')) ?? []).toEqual([])
     })
   })
 })
@@ -634,9 +653,9 @@ describe('user-install', () => {
   // the Tests stack declares it under `environment`, so compose interpolates
   // it from this process — and the Bootstrap script's setup_ssh wires it
   // into authorized_keys on first boot. The Tests stack publishes sshd on a
-  // random port on every interface, resolved below through `compose port`.
-  // Both are throwaway: the key directory goes in afterAll, the port dies
-  // with the container in the global teardown's down.
+  // random port bound to the host's loopback, resolved below through
+  // `compose port`. Both are throwaway: the key directory goes in afterAll,
+  // the port dies with the container in the global teardown's down.
   let keyDir = ''
   let keyPath = ''
   let sshPort = ''
@@ -645,27 +664,15 @@ describe('user-install', () => {
   // wider than env's inferred literal so the key can join it.
   let stackEnv: Record<string, string | undefined> = env
 
-  // Where the published SSH port is reached from. A plain host uses its
-  // own loopback; a runner inside a container (marked by /.dockerenv)
-  // cannot reach the host's loopback, only the host itself through the
-  // default route's gateway — the one host address a container can use to
-  // reach a published port.
-  const defaultGateway = () => {
-    const routes = readFileSync('/proc/net/route', 'utf8')
-    for (const line of routes.split('\n').slice(1)) {
-      const [, destination, gateway] = line.trim().split(/\s+/)
-      if (destination === '00000000' && gateway) {
-        // /proc/net/route stores the gateway little-endian.
-        const bytes = gateway.match(/../g) ?? []
-        if (bytes.length === 4) {
-          const [b0 = '', b1 = '', b2 = '', b3 = ''] = bytes
-          return [b3, b2, b1, b0].map((byte) => Number.parseInt(byte, 16)).join('.')
-        }
-      }
-    }
-    throw new Error('no default route in /proc/net/route')
-  }
-  const sshHost = existsSync('/.dockerenv') ? defaultGateway() : '127.0.0.1'
+  // The SSH target: 127.0.0.1, unconditionally. Wherever the suite is
+  // supported, the daemon it talks to shares the runner's network namespace
+  // — the host's own daemon on a plain host or the CI runner, the Embedded
+  // daemon inside a workspace — and compose's builtin port driver binds
+  // published ports inside that same namespace, so loopback always reaches
+  // the port. (A runner that reaches a host daemon through a mounted socket
+  // — the retired Docker-out-of-Docker shape — has no address that works:
+  // that runner shape is unsupported, and such runs verify in CI.)
+  const sshHost = '127.0.0.1'
 
   // Real-SSH helpers for the PATH-hook surfaces below. ssh has no long
   // options: -i names the identity, -p the port. BatchMode never prompts,
@@ -734,12 +741,15 @@ describe('user-install', () => {
     const containerId = (await $`${compose} ps --quiet workspace`.env(stackEnv).text()).trim()
     container = (await $`docker inspect --format {{.Name}} ${containerId}`.text()).trim().replace(/^\//, '')
 
-    // The Tests stack publishes sshd on a random port on every interface (a
-    // loopback-bound port would be unreachable from a workspace — ADR 0005);
-    // `compose port` names it as `<address>:<port>`. stackEnv keeps every
-    // command against this stack interpolating from the same environment.
+    // The Tests stack publishes sshd on a random port bound to the host's
+    // loopback (the only address the daemon serving this suite always
+    // shares with the runner); `compose port` names it as `<address>:<port>`,
+    // and the assertion pins the loopback binding itself — a move back to
+    // every-interface fails here, not just downstream at the SSH calls.
+    // stackEnv keeps every command against this stack interpolating from
+    // the same environment.
     const published = (await $`${compose} port workspace 22`.env(stackEnv).text()).trim()
-    expect(published).toMatch(/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/)
+    expect(published).toMatch(/^127\.0\.0\.1:\d+$/)
     sshPort = published.split(':')[1] ?? ''
   }, 1_800_000)
 
@@ -1028,13 +1038,31 @@ describe('user-install', () => {
       expect(await sshCommand('twg --version')).toMatch(/^\d+\.\d+\.\d+$/)
     }, 60_000)
 
-    // The socket-group regression: compose's group_add grants the docker
-    // socket's GID only to the container's process tree, but sshd rebuilds
-    // each session's groups from /etc/group — the entrypoint must
-    // materialize the group and ubuntu's membership there, or every docker
-    // call from an SSH shell dies on EACCES at the socket.
-    test('a login shell carries the docker socket group', async () => {
-      expect((await sshLogin('id --groups')).split(/\s+/)).toContain(env.DOCKER_GID)
+    // The Docker environment on every SSH surface, the successor of the
+    // socket-group regression: the environment being built from scratch, the
+    // baked XDG_RUNTIME_DIR and DOCKER_HOST can only reach a surface through
+    // the Env loader's projection — and the values name the Embedded
+    // daemon's own socket, never a host one. The four surfaces are the ones
+    // a developer (and a coding agent) actually type docker on.
+    test('XDG_RUNTIME_DIR and DOCKER_HOST carry their baked values on every SSH surface', async () => {
+      const baked = '/run/user/1000|unix:///run/user/1000/docker.sock'
+      // The trailing \n in the format keeps the resolved pair on its own
+      // line — on the pty surface a missing newline would run it into the
+      // next prompt — and is trimmed away by the exact-match surfaces.
+      const probe = `printf '%s|%s\\n' "$XDG_RUNTIME_DIR" "$DOCKER_HOST"`
+      // The login shell (the Env loader through /etc/profile.d)…
+      expect(await sshLogin(probe)).toBe(baked)
+      // …the bare `ssh host <cmd>` shell (the loader at the top of
+      // /etc/bash.bashrc)…
+      expect(await sshCommand(probe)).toBe(baked)
+      // …the interactive shell: the pty echoes the piped input back (CRLF
+      // lines), so the resolved pair is matched per line, not compared
+      // whole.
+      expect(await sshInteractive(probe)).toMatch(/^\/run\/user\/1000\|unix:\/\/\/run\/user\/1000\/docker\.sock$/m)
+      // …and the nested non-interactive bash — the coding-agent surface:
+      // the outer command shell's single quotes keep the expansion for the
+      // inner bash, which loads the environment through BASH_ENV.
+      expect(await sshCommand(`bash -c 'printf "%s|%s\\n" "$XDG_RUNTIME_DIR" "$DOCKER_HOST"'`)).toBe(baked)
     }, 60_000)
 
     // The interactive-only carve-out wiring over the real sshd: fnm's eval

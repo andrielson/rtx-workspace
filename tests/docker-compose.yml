@@ -13,6 +13,10 @@
 # resolves against this file's directory, tests/. Both builds use context
 # src, the tracked symlink tests/src -> ../src, so the uploaded tree is
 # exactly what a plain build from src/ would send (ADR 0007).
+# The stack runs the workspace the way it will actually run: with the
+# Runtime posture declared on the service below and no host Docker socket —
+# the workspace's Embedded daemon is the daemon every suite command talks
+# to.
 
 services:
   workspace:
@@ -71,23 +75,20 @@ services:
         target: /dev/net/tun
         permissions: rwm
     volumes:
-      - type: bind
-        source: /var/run/docker.sock
-        target: /var/run/docker.sock
       - type: volume
         source: nix
         target: /nix
-    group_add:
-      - ${DOCKER_GID:-990}
     working_dir: /nix/ubuntu
     # The matching throwaway SSH surface: random host port (resolved by the
     # suite through `docker compose port`), gone with the container when the
-    # stack comes down. Every interface, not loopback-only: a runner inside
-    # a workspace cannot reach the host's loopback, only the host's gateway
-    # address (ADR 0005) — and a throwaway port and key bound the exposure.
+    # stack comes down. host_ip pins it to the host's loopback: wherever the
+    # suite is supported, the daemon serving it shares the runner's network
+    # namespace — the host's own daemon on a plain host or the CI runner,
+    # the Embedded daemon inside a workspace — so 127.0.0.1 always reaches
+    # the port, and a throwaway-key sshd stays off every other interface.
     ports:
       - target: 22
-        host_ip: 0.0.0.0
+        host_ip: 127.0.0.1
         protocol: tcp
     # Healthy only once sshd answers — which happens after the first-boot
     # bootstrap finishes, so `up --wait` gates on a fully-booted workspace.
