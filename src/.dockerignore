@@ -6,6 +6,7 @@
 *
 !01-home-bash-env.sh
 !docker-entrypoint.sh
+!dockerd-ctl.sh
 !home-env-mirror.sh
 !sshd_config_ubuntu
 !user-install.sh
