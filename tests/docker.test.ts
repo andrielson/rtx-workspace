@@ -1046,7 +1046,10 @@ describe('user-install', () => {
     // a developer (and a coding agent) actually type docker on.
     test('XDG_RUNTIME_DIR and DOCKER_HOST carry their baked values on every SSH surface', async () => {
       const baked = '/run/user/1000|unix:///run/user/1000/docker.sock'
-      const probe = `printf '%s|%s' "$XDG_RUNTIME_DIR" "$DOCKER_HOST"`
+      // The trailing \n in the format keeps the resolved pair on its own
+      // line — on the pty surface a missing newline would run it into the
+      // next prompt — and is trimmed away by the exact-match surfaces.
+      const probe = `printf '%s|%s\\n' "$XDG_RUNTIME_DIR" "$DOCKER_HOST"`
       // The login shell (the Env loader through /etc/profile.d)…
       expect(await sshLogin(probe)).toBe(baked)
       // …the bare `ssh host <cmd>` shell (the loader at the top of
@@ -1059,7 +1062,7 @@ describe('user-install', () => {
       // …and the nested non-interactive bash — the coding-agent surface:
       // the outer command shell's single quotes keep the expansion for the
       // inner bash, which loads the environment through BASH_ENV.
-      expect(await sshCommand(`bash -c 'printf "%s|%s" "$XDG_RUNTIME_DIR" "$DOCKER_HOST"'`)).toBe(baked)
+      expect(await sshCommand(`bash -c 'printf "%s|%s\\n" "$XDG_RUNTIME_DIR" "$DOCKER_HOST"'`)).toBe(baked)
     }, 60_000)
 
     // The interactive-only carve-out wiring over the real sshd: fnm's eval
