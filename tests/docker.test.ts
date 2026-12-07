@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { $ } from 'bun'
 
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { connect as netConnect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -1213,7 +1214,8 @@ describe('user-install', () => {
   // never do: a nested `docker run` reads a workspace file and the
   // workspace reads back a file the container wrote, `docker build` builds
   // from a relative context, and `docker compose up` starts a service
-  // carrying a relative bind. The block hands the stack on exactly as the
+  // carrying a relative bind whose published port answers inside the
+  // workspace. The block hands the stack on exactly as the
   // restart and recreate tests need it: the daemon left running and the two
   // markers in place (the `builtImage` tag and the `markerVolume` volume,
   // both defined at the user-install level above), and nothing else — the
@@ -1259,24 +1261,34 @@ describe('user-install', () => {
       expect(built).toBe('built-by-the-tests')
     }, 300_000)
 
-    test('docker compose up starts a service carrying a relative bind mount', async () => {
+    test('docker compose up starts a service carrying a relative bind and a published port answers inside the workspace', async () => {
       // The compose file's ./ resolves against its own directory inside the
       // workspace; the daemon shares that filesystem, so the nested service
       // reads the real file. alpine:3.21 again — the one third-party image
-      // the block pulls, reused by every check; busybox tail has no long
-      // option for -f, and the bare keep-alive command needs one.
+      // the block pulls, reused by every check. Its busybox nc serves the
+      // published port: -l listens, -k keeps accepting (the -e persistent
+      // server), -e hands every connection to /bin/cat, which echoes it
+      // straight back — no package fetched at test time. nc keeps PID 1 in
+      // the foreground like the bare keep-alive command would, and it has
+      // no long options (neither did tail). The port binds the workspace's
+      // own loopback, above the privileged range.
       await execUbuntu(`cd /nix/ubuntu
         mkdir --parents embedded-compose/www
         printf 'served-from-the-workspace' > embedded-compose/www/index.txt
         printf '%s' 'services:
           web:
             image: alpine:3.21
-            command: tail -f /dev/null
+            command: nc -lk -p 8080 -e /bin/cat
             volumes:
               - type: bind
                 source: ./www
                 target: /data
                 read_only: true
+            ports:
+              - target: 8080
+                host_ip: 127.0.0.1
+                published: "18080"
+                protocol: tcp
         ' > embedded-compose/compose.yaml
         cd embedded-compose
         docker compose up --detach`)
@@ -1284,6 +1296,21 @@ describe('user-install', () => {
         expect(await execUbuntu('cd embedded-compose && docker compose exec web cat /data/index.txt')).toBe(
           'served-from-the-workspace',
         )
+        // The published port answers inside the workspace — the daemon
+        // binds it on the workspace's own loopback, and the echo comes back
+        // from the nested container. Polling because the bind takes a
+        // moment; the probe's read -t 5 keeps a silent peer from eating the
+        // budget (bash has no long form for -c; nothrow() turns the failed
+        // probes into exit codes for the loop).
+        let echoed = ''
+        for (let attempt = 0; attempt < 80 && !echoed; attempt++) {
+          const probe = await execUbuntuQuiet(
+            `exec 3<>/dev/tcp/127.0.0.1/18080 && printf 'echo-through-the-compose-port\\n' >&3 && read -t 5 -r line <&3 && printf '%s' "$line"`,
+          )
+          if (probe.exitCode === 0) echoed = probe.stdout.toString().trim()
+          else await Bun.sleep(250)
+        }
+        expect(echoed).toBe('echo-through-the-compose-port')
       } finally {
         // The handoff contract: the nested service comes down after its
         // check, so the later blocks inherit a quiet daemon — quietly, so a
@@ -1414,26 +1441,52 @@ describe('user-install', () => {
       )
     }, 180_000)
 
+    // The test host speaks the echo protocol through a raw socket: the nc
+    // server below talks no HTTP, so curl has nothing to probe with on this
+    // side. The helper connects, sends one line and resolves with the
+    // echoed line back — an empty string on any failure or silence (5 s),
+    // so the caller's poll loop treats it exactly like its other failed
+    // probes.
+    const echoOverTcp = (port: number, line: string) =>
+      new Promise<string>((resolve) => {
+        const socket = netConnect({ host: '127.0.0.1', port })
+        const done = (value: string) => {
+          socket.destroy()
+          resolve(value)
+        }
+        const timer = setTimeout(() => done(''), 5_000)
+        socket.once('error', () => {
+          clearTimeout(timer)
+          done('')
+        })
+        socket.once('connect', () => socket.write(`${line}\n`))
+        socket.once('data', (data: Buffer) => {
+          clearTimeout(timer)
+          done(data.toString().trim())
+        })
+      })
+
     test('a nested container publishing a port answers inside the workspace and over an SSH local forward', async () => {
-      // Alpine splits BusyBox's httpd out of the base image's busybox into
-      // the busybox-extras package, so the server rides the container's own
-      // apk fetch — still the one third-party image the block pulls, and no
-      // second one. httpd has no long options: -f keeps it in the foreground
-      // (a self-daemonizing PID 1 would end the container immediately), -p
-      // is the port, -h the document root. The published port is well above
-      // the privileged range and the bind source keeps the relative shape
-      // the earlier bind-mount check proved. The service rides its container
-      // ID, not a fixed name: this daemon and its volume outlive this block,
-      // so a name could collide with a stale container from an earlier run.
-      const httpd = await execUbuntu(`cd /nix/ubuntu
-        mkdir --parents embedded-port/www
-        printf 'served-through-ssh-forward' > embedded-port/www/index.txt
-        docker run --detach --rm --publish 18080:8080 --volume ./embedded-port/www:/www:ro alpine:3.21 sh -c 'apk add --no-cache busybox-extras > /dev/null 2>&1 && exec httpd -f -p 8080 -h /www'`)
+      // Base alpine's busybox nc is the whole server: -l listens, -k keeps
+      // accepting (the -e persistent server), -e hands every connection to
+      // /bin/cat, which echoes it straight back — the one third-party image
+      // the block pulls serves this check too, with no package fetched at
+      // test time (busybox has no httpd, and nc has no long options). The
+      // published port binds the workspace's loopback and sits well above
+      // the privileged range. The container rides its ID, not a fixed name:
+      // this daemon and its volume outlive this block, so a name could
+      // collide with a stale container from an earlier run.
+      const listener = await execUbuntu(
+        'docker run --detach --rm --publish 127.0.0.1:18081:8080 alpine:3.21 nc -lk -p 8080 -e /bin/cat',
+      )
       // The local half of the forward binds the test host, where another
       // worktree's suite may run beside this one — an ephemeral listener
-      // reserves a free port and steps aside before ssh takes it.
+      // reserves a free port and steps aside before ssh takes it. The type
+      // leaves the bound port undefined-able, but a served socket always
+      // has one: a missing port means the reservation itself failed.
       const reserve = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
       const tunnelPort = reserve.port
+      if (tunnelPort === undefined) throw new Error('the ephemeral port reservation came back without a port')
       reserve.stop(true)
       // ssh has no long options for these: -N forwards only (no shell), -L
       // is the local forward, and ExitOnForwardFailure turns a failed bind
@@ -1446,43 +1499,41 @@ describe('user-install', () => {
           '-o',
           'ExitOnForwardFailure=yes',
           '-L',
-          `127.0.0.1:${tunnelPort}:127.0.0.1:18080`,
+          `127.0.0.1:${tunnelPort}:127.0.0.1:18081`,
           `ubuntu@${sshHost}`,
         ],
         { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
       )
       try {
         // Inside the workspace the published port is the workspace's own
-        // loopback; the same answer curl gets there, the tunnel must return.
-        // --max-time keeps a hung probe from eating the poll budget.
+        // loopback; the echo the tunnel must return, the workspace got
+        // first. Polling because the published bind takes a moment, and the
+        // probe's read -t 5 keeps a silent peer from eating the budget.
         let inside = ''
         for (let attempt = 0; attempt < 80 && !inside; attempt++) {
           const probe = await execUbuntuQuiet(
-            'curl --fail --silent --show-error --max-time 5 http://127.0.0.1:18080/index.txt',
+            `exec 3<>/dev/tcp/127.0.0.1/18081 && printf 'echo-through-the-workspace\\n' >&3 && read -t 5 -r line <&3 && printf '%s' "$line"`,
           )
           if (probe.exitCode === 0) inside = probe.stdout.toString().trim()
           else await Bun.sleep(250)
         }
-        expect(inside).toBe('served-through-ssh-forward')
+        expect(inside).toBe('echo-through-the-workspace')
         let forwarded = ''
         for (let attempt = 0; attempt < 40 && !forwarded; attempt++) {
           // A tunnel that died (forward refused, port raced away) must not
-          // buy the loop its full wait — curl would never answer.
+          // buy the loop its full wait — the echo would never arrive.
           if (tunnel.exitCode !== null) break
-          const probe = await $`curl --fail --silent --show-error --max-time 5 http://127.0.0.1:${tunnelPort}/index.txt`
-            .nothrow()
-            .quiet()
-          if (probe.exitCode === 0) forwarded = probe.stdout.toString().trim()
-          else await Bun.sleep(250)
+          forwarded = await echoOverTcp(tunnelPort, 'echo-through-the-ssh-forward')
+          if (!forwarded) await Bun.sleep(250)
         }
-        expect(forwarded).toBe('served-through-ssh-forward')
+        expect(forwarded).toBe('echo-through-the-ssh-forward')
       } finally {
-        // The hand-off: the service comes down and the scratch directory
-        // goes, quietly, so a teardown failure never shadows the assertions.
+        // The hand-off: the service comes down, quietly, so a teardown
+        // failure never shadows the assertions — the daemon stays running
+        // for the blocks behind this one.
         tunnel.kill()
         await tunnel.exited
-        await execUbuntuQuiet(`docker stop ${httpd} > /dev/null`)
-        await execUbuntuQuiet('rm --recursive --force /nix/ubuntu/embedded-port')
+        await execUbuntuQuiet(`docker stop ${listener} > /dev/null`)
       }
     }, 240_000)
 
