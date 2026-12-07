@@ -76,6 +76,26 @@ if (servingDaemonRootless) {
   console.log('Serving daemon is rootless: skipping the Embedded daemon tests (double nesting).')
 }
 
+// The one sshd-readiness poll, shared by every boot the suite waits on
+// outside compose's `up --wait` gate. The entrypoint execs sshd only after
+// the boot's own steps (the runtime-directory repair, the nginx wait,
+// provisioning or its skip), so sshd answering on /dev/tcp — the same probe
+// the Tests stack's healthcheck uses — is the boot-done probe. bash has no
+// long form for -c, and nothrow() resolves the exit code instead of
+// throwing on the failed probes that make up the polling. The budget is
+// the caller's: seconds for a skipped boot, the provisioning window for a
+// bootstrap run.
+const waitForSshd = async (bootingContainer: string, budgetMs: number) => {
+  const probe = 'exec 3<>/dev/tcp/127.0.0.1/22'
+  const probeOk = async () =>
+    (await $`docker exec ${bootingContainer} bash -c ${probe}`.nothrow().quiet()).exitCode === 0
+  const deadline = Date.now() + budgetMs
+  while (!(await probeOk())) {
+    if (Date.now() > deadline) throw new Error(`sshd never came up in ${bootingContainer}`)
+    await Bun.sleep(1_000)
+  }
+}
+
 // bun:test kills hooks after 5s by default; the --pull build fetches base
 // images over the network and can take far longer, so every hook carries an
 // explicit timeout.
@@ -379,18 +399,10 @@ describe('Dockerfile', () => {
         .quiet()
 
       try {
-        // Poll until sshd answers inside the container (the same probe the
-        // Tests stack's healthcheck uses); bash has no long form for -c, and
-        // nothrow() resolves the exit code instead of throwing on a failed
-        // probe.
-        const probe = 'exec 3<>/dev/tcp/127.0.0.1/22'
-        const probeOk = async () =>
-          (await $`docker exec ${skipContainer} bash -c ${probe}`.nothrow().quiet()).exitCode === 0
-        const deadline = Date.now() + 30_000
-        while (!(await probeOk())) {
-          if (Date.now() > deadline) throw new Error(`sshd never came up in ${skipContainer}`)
-          await Bun.sleep(1_000)
-        }
+        // Poll until sshd answers inside the container: sshd is the boot's
+        // last step, so it is the skip-path boot-done probe (waitForSshd
+        // above runs it; the budget stays short — nothing is provisioned).
+        await waitForSshd(skipContainer, 30_000)
 
         // sshd answering with neither the bootstrap's marker line nor the
         // nginx wait line: the skip bypassed provisioning before any wait.
@@ -429,19 +441,10 @@ describe('Dockerfile', () => {
         .quiet()
 
       try {
-        // Poll until sshd answers inside the container (the same probe the
-        // Tests stack's healthcheck uses); sshd only comes up once the
-        // entrypoint's boot — and its repair — has run. bash has no long
-        // form for -c, and nothrow() resolves the exit code instead of
-        // throwing on a failed probe.
-        const probe = 'exec 3<>/dev/tcp/127.0.0.1/22'
-        const probeOk = async () =>
-          (await $`docker exec ${repairContainer} bash -c ${probe}`.nothrow().quiet()).exitCode === 0
-        const deadline = Date.now() + 30_000
-        while (!(await probeOk())) {
-          if (Date.now() > deadline) throw new Error(`sshd never came up in ${repairContainer}`)
-          await Bun.sleep(1_000)
-        }
+        // Poll until sshd answers inside the container: sshd only comes up
+        // once the entrypoint's boot — and its repair — has run
+        // (waitForSshd above runs the probe).
+        await waitForSshd(repairContainer, 30_000)
 
         // The repaired state, asserted from outside: owner and mode
         // re-asserted, the stale daemon files gone, the daemon log kept
@@ -1723,19 +1726,10 @@ describe('user-install', () => {
 
     // Provisioning gates sshd (the entrypoint execs it only once the
     // bootstrap finishes), so sshd answering inside the container is
-    // itself the provisioning-done probe — the same probe the healthcheck
-    // uses (bash has no long form for -c; /dev/tcp has no long form at
-    // all). nothrow() resolves the exit code instead of throwing on the
-    // failed probes that make up the polling.
+    // itself the provisioning-done probe — waitForSshd runs it; only the
+    // budget differs: the full provisioning window.
     const waitForProvisioning = async () => {
-      const probe = 'exec 3<>/dev/tcp/127.0.0.1/22'
-      const probeOk = async () =>
-        (await $`docker exec ${skipContainer} bash -c ${probe}`.nothrow().quiet()).exitCode === 0
-      const deadline = Date.now() + 900_000
-      while (!(await probeOk())) {
-        if (Date.now() > deadline) throw new Error(`sshd never came up in ${skipContainer}`)
-        await Bun.sleep(1_000)
-      }
+      await waitForSshd(skipContainer, 900_000)
     }
 
     // The shared boot shape of every test in the block: reset the project
