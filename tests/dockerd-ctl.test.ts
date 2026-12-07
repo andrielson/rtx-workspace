@@ -10,9 +10,10 @@ import { join } from 'node:path'
 // their outputs and exit codes, and the failure paths — the root refusal,
 // the missing-binary message, the DOCKER_HOST refusal, a stale PID file —
 // run the real script as a command against stand-in binaries on PATH, so no
-// Docker and no daemon is involved anywhere. The static guards that keep
-// Docker-out-of-Docker out of the image files belong to the ticket that
-// removes it.
+// Docker and no daemon is involved anywhere. The static guards at the bottom
+// keep the retired Docker-out-of-Docker shape out of the image files: the
+// entrypoint and the Tests compose file can no longer name the host socket
+// or the socket-group wiring.
 describe('dockerd-ctl', () => {
   const scriptPath = join(import.meta.dir, '..', 'src', 'dockerd-ctl.sh')
   const script = readFileSync(scriptPath, 'utf8')
@@ -249,5 +250,45 @@ describe('dockerd-ctl', () => {
         .join('\n')
       expect(code).not.toContain('SKIP_USER_INSTALL')
     })
+  })
+})
+
+// The static guards: the removal of the host Docker socket cannot be undone
+// by accident. The entrypoint once enrolled ubuntu in the socket's group and
+// the Tests stack bind-mounted the socket; the Embedded daemon replaced both,
+// and these guards keep any of it from creeping back.
+describe('static guards', () => {
+  const entrypointPath = join(import.meta.dir, '..', 'src', 'docker-entrypoint.sh')
+  const composePath = join(import.meta.dir, 'docker-compose.yml')
+
+  // Comments are dropped first, so prose that explains the embedded model
+  // stays harmless — the way the Bootstrap script's static curl test reads
+  // its script.
+  const code = (source: string) =>
+    source
+      .split('\n')
+      .filter((line) => !/^\s*#/.test(line))
+      .join('\n')
+
+  test('the entrypoint names no host Docker socket and no socket-group helper', () => {
+    const source = code(readFileSync(entrypointPath, 'utf8'))
+    expect(source).not.toContain('ensure_docker_socket_group')
+    // The one socket the boot may name is the Embedded daemon's own, under
+    // the baked XDG_RUNTIME_DIR — the runtime-directory repair removes the
+    // stale one a same-container restart leaves. Any other path is the
+    // retired host socket (or some other foreign daemon's socket) coming
+    // back.
+    const sockets = [...source.matchAll(/[\w./-]*docker\.sock/g)].map((match) => match[0].replace(/^\/+/, '/'))
+    for (const socket of sockets) {
+      expect(socket).toBe('/run/user/1000/docker.sock')
+    }
+  })
+
+  test('the Tests compose file declares no host socket mount and no group_add', () => {
+    const source = code(readFileSync(composePath, 'utf8'))
+    expect(source).not.toContain('/var/run/docker.sock')
+    // The socket's group grant rode compose's group_add; with the socket
+    // gone the key has no reason to exist in the file at all.
+    expect(source).not.toContain('group_add')
   })
 })
