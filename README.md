@@ -290,7 +290,11 @@ so the default posture carries no FUSE device.
 The daemon never starts itself: SSH in and run `dockerd-ctl start` — the
 Daemon controller, which also answers `status`, `logs`, `stop` and
 `restart` — whenever you want Docker; a workspace that never asks pays no
-daemon cost. Its persistent state lives on the single `/nix` volume
+daemon cost. The controller's two grace periods are configurable:
+`DOCKERD_START_TIMEOUT` bounds the wait for the daemon to answer after a
+launch and `DOCKERD_STOP_TIMEOUT` the wait for it to exit on stop, both in
+seconds and both defaulting to 30. Its persistent state lives on the
+single `/nix` volume
 (`/nix/ubuntu/.local/share/docker`), its ephemeral state — socket, PID
 file, log — in `/run/user/1000`, the baked `XDG_RUNTIME_DIR` (where fnm's
 per-session multishell directory also sits now, having moved out of the
@@ -364,8 +368,9 @@ multiply disk, network and CPU cost — budget accordingly.
 - `describe("Dockerfile")` verifies the **Image contract**: what the image
   alone delivers before the Bootstrap script ever runs. A one-off workspace
   container (entrypoint replaced by `sleep infinity`, dependencies skipped)
-  is probed with `docker compose exec` as the `ubuntu` user (plus one bare
-  `docker exec` for the image-ENV PATH hook) across eleven groups — nix,
+  is probed with `docker compose exec` as the `ubuntu` user (plus two bare
+  `docker exec` probes — the image-ENV PATH hook and `dockerd-ctl status`)
+  across eleven groups — nix,
   retired toolchains and managers, environment, env loading, files and
   permissions, privileges, image config, entrypoint, system packages,
   rootless Docker prerequisites (the file-capability `uidmap` helpers, the
