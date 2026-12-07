@@ -1296,11 +1296,204 @@ describe('user-install', () => {
       ).toBe('survives-recreate')
     }, 120_000)
 
+    // The daemon-quality checks and the lifecycle contract, proven where a
+    // developer uses them: the SSH login shell and the bare `ssh host <cmd>`
+    // surface (both defined at the user-install level above). Both helpers
+    // throw on a non-zero remote exit — ssh propagates it — so a successful
+    // return already pins exit 0; the unhealthy paths capture the exit code
+    // in the remote script instead, with `printf 'exit=%s\n' "$?"`. From
+    // here on every test below hands the daemon on in the state its name
+    // promises, because the hand-off test at the end pins the state the
+    // restart and recreate tests consume.
+    test('docker info reports a rootless daemon on a native overlay driver with its data root on the /nix volume', async () => {
+      // The format string rides a variable: Bun Shell would read the braces
+      // of a literal template as its own expansion syntax — the same reason
+      // the rootless gate's probe at the top of the file carries one.
+      const infoFormat = 'driver={{.Driver}} root={{.DockerRootDir}} security={{json .SecurityOptions}}'
+      const info = await execUbuntu(`docker info --format '${infoFormat}'`)
+      // A native kernel overlay driver: Docker 29 reports the containerd
+      // image store's driver as overlayfs, older engines as overlay2 — the
+      // vfs fallback or fuse-overlayfs would mean the daemon lost the
+      // unprivileged overlay mount this stack's Runtime posture provides.
+      expect(/^driver=(\S+)/.exec(info)?.[1] ?? '').toMatch(/^(overlayfs|overlay2)$/)
+      expect(info).toContain('root=/nix/ubuntu/.local/share/docker')
+      expect(info).toContain('rootless')
+    }, 60_000)
+
+    test('the controller refuses root on a bare docker exec', async () => {
+      // The exception to the SSH surfaces: root never SSHes into this
+      // workspace, but a bare docker exec is the surface a root-side tool
+      // gets. No bash -c wrapper: the controller binary itself is the
+      // command, and nothrow/quiet captures its refusal as data.
+      const refusal = await $`docker exec ${container} dockerd-ctl status`.nothrow().quiet()
+      expect(refusal.exitCode).toBe(1)
+      expect(refusal.stderr.toString()).toContain('dockerd-ctl must be run as the ubuntu user.')
+    }, 60_000)
+
+    test('dockerd-ctl start is idempotent on both SSH surfaces', async () => {
+      // The daemon is already up here (the block's start test above brought
+      // it), so a start must change nothing on either surface: the same
+      // already-running line, exit 0.
+      const alreadyRunning =
+        /^dockerd-rootless is already running \(pid=\d+, host=unix:\/\/\/run\/user\/1000\/docker\.sock\)\.\nexit=0$/
+      expect(await sshLogin(`dockerd-ctl start; printf 'exit=%s\\n' "$?"`)).toMatch(alreadyRunning)
+      expect(await sshCommand(`dockerd-ctl start; printf 'exit=%s\\n' "$?"`)).toMatch(alreadyRunning)
+    }, 120_000)
+
+    test('dockerd-ctl status prints one line and exits 0 while healthy, on both SSH surfaces', async () => {
+      const healthy = /^running \(pid=\d+, host=unix:\/\/\/run\/user\/1000\/docker\.sock\)\nexit=0$/
+      expect(await sshCommand(`dockerd-ctl status; printf 'exit=%s\\n' "$?"`)).toMatch(healthy)
+      expect(await sshLogin(`dockerd-ctl status; printf 'exit=%s\\n' "$?"`)).toMatch(healthy)
+    }, 120_000)
+
+    test('dockerd-ctl logs prints the daemon log on both SSH surfaces', async () => {
+      // Bare logs prints the whole log: the controller's own launch markers
+      // (one per start) and the daemon's words must both be in it. Extra
+      // arguments ride through to tail.
+      const logs = await sshLogin('dockerd-ctl logs')
+      expect(logs).toContain('=== dockerd-ctl start (')
+      expect(logs).toContain('level=info')
+      expect(await sshCommand('dockerd-ctl logs --lines=1')).not.toBe('')
+    }, 120_000)
+
+    test('dockerd-ctl stop is idempotent on both SSH surfaces and status reports the daemon stopped', async () => {
+      expect(await sshCommand('dockerd-ctl stop')).toMatch(/^dockerd-rootless stopped \(pid=\d+\)\.$/)
+      // The second stop finds no PID file at all (the first removed it) —
+      // the exact line that variant prints.
+      expect(await sshLogin('dockerd-ctl stop')).toBe('dockerd-rootless is already stopped.')
+      // The unhealthy half of the status contract: one word, exit 1.
+      expect(await sshCommand(`dockerd-ctl status; printf 'exit=%s\\n' "$?"`)).toBe('stopped\nexit=1')
+    }, 120_000)
+
+    test('dockerd-ctl start brings the stopped daemon back and restart is stop then start', async () => {
+      expect(await sshCommand('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+      // Both halves verbatim on one surface's stdout — the stopped line of
+      // the stop, the started line of the fresh launch — and a healthy
+      // one-line status after.
+      expect(await sshLogin('dockerd-ctl restart')).toMatch(
+        /^dockerd-rootless stopped \(pid=\d+\)\.\ndockerd-rootless started \(pid=\d+, host=/,
+      )
+      expect(await sshCommand('dockerd-ctl status')).toMatch(
+        /^running \(pid=\d+, host=unix:\/\/\/run\/user\/1000\/docker\.sock\)$/,
+      )
+    }, 180_000)
+
+    test('a SIGKILL on the daemon leaves status reporting stopped and start recovers', async () => {
+      // The recorded PID is the controller's own notion of "the daemon": the
+      // process the PID file names — the rootlesskit that dockerd-rootless
+      // exec'd into. SIGKILL is the crash a developer cannot intercept (no
+      // handler, no clean shutdown), so recovery must work from the on-disk
+      // state alone; kill is a bash builtin with no long options.
+      const pid = await sshCommand('cat /run/user/1000/dockerd.pid')
+      expect(pid).toMatch(/^\d+$/)
+      await sshCommand(`kill -s KILL ${pid}`)
+      // The kill lands asynchronously for an observer, and the dead process
+      // stays a zombie until the workspace's init reaps it — while it
+      // lingers, the controller's PID-reuse guard legitimately counts the
+      // recorded PID as alive, and `status` reports stopped only through its
+      // readiness half. Poll until both the verdict (stopped, exit 1) and
+      // the reaping (the PID gone — a zombie still answers kill -0) hold,
+      // the same state a developer's delayed retry finds.
+      let status = ''
+      for (let attempt = 0; attempt < 40; attempt++) {
+        status = await sshCommand(
+          `dockerd-ctl status; printf 'exit=%s\\n' "$?"; if kill -0 ${pid} 2> /dev/null; then printf 'pid=live\\n'; else printf 'pid=gone\\n'; fi`,
+        )
+        if (status === 'stopped\nexit=1\npid=gone') break
+        await Bun.sleep(500)
+      }
+      expect(status).toBe('stopped\nexit=1\npid=gone')
+      // Recovery is a fresh launch — only the launch path prints "started".
+      expect(await sshCommand('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+      expect(await sshCommand('dockerd-ctl status')).toMatch(
+        /^running \(pid=\d+, host=unix:\/\/\/run\/user\/1000\/docker\.sock\)$/,
+      )
+    }, 180_000)
+
+    test('a nested container publishing a port answers inside the workspace and over an SSH local forward', async () => {
+      // Alpine splits BusyBox's httpd out of the base image's busybox into
+      // the busybox-extras package, so the server rides the container's own
+      // apk fetch — still the one third-party image the block pulls, and no
+      // second one. httpd has no long options: -f keeps it in the foreground
+      // (a self-daemonizing PID 1 would end the container immediately), -p
+      // is the port, -h the document root. The published port is well above
+      // the privileged range and the bind source keeps the relative shape
+      // the earlier bind-mount check proved. The service rides its container
+      // ID, not a fixed name: this daemon and its volume outlive this block,
+      // so a name could collide with a stale container from an earlier run.
+      const httpd = await execUbuntu(`cd /nix/ubuntu
+        mkdir --parents embedded-port/www
+        printf 'served-through-ssh-forward' > embedded-port/www/index.txt
+        docker run --detach --rm --publish 18080:8080 --volume ./embedded-port/www:/www:ro alpine:3.21 sh -c 'apk add --no-cache busybox-extras > /dev/null 2>&1 && exec httpd -f -p 8080 -h /www'`)
+      // The local half of the forward binds the test host, where another
+      // worktree's suite may run beside this one — an ephemeral listener
+      // reserves a free port and steps aside before ssh takes it.
+      const reserve = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
+      const tunnelPort = reserve.port
+      reserve.stop(true)
+      // ssh has no long options for these: -N forwards only (no shell), -L
+      // is the local forward, and ExitOnForwardFailure turns a failed bind
+      // into a dead tunnel instead of a silent one.
+      const tunnel = Bun.spawn(
+        [
+          'ssh',
+          ...sshOptions(),
+          '-N',
+          '-o',
+          'ExitOnForwardFailure=yes',
+          '-L',
+          `127.0.0.1:${tunnelPort}:127.0.0.1:18080`,
+          `ubuntu@${sshHost}`,
+        ],
+        { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+      )
+      try {
+        // Inside the workspace the published port is the workspace's own
+        // loopback; the same answer curl gets there, the tunnel must return.
+        // --max-time keeps a hung probe from eating the poll budget.
+        let inside = ''
+        for (let attempt = 0; attempt < 80 && !inside; attempt++) {
+          const probe = await execUbuntuQuiet(
+            'curl --fail --silent --show-error --max-time 5 http://127.0.0.1:18080/index.txt',
+          )
+          if (probe.exitCode === 0) inside = probe.stdout.toString().trim()
+          else await Bun.sleep(250)
+        }
+        expect(inside).toBe('served-through-ssh-forward')
+        let forwarded = ''
+        for (let attempt = 0; attempt < 40 && !forwarded; attempt++) {
+          // A tunnel that died (forward refused, port raced away) must not
+          // buy the loop its full wait — curl would never answer.
+          if (tunnel.exitCode !== null) break
+          const probe = await $`curl --fail --silent --show-error --max-time 5 http://127.0.0.1:${tunnelPort}/index.txt`
+            .nothrow()
+            .quiet()
+          if (probe.exitCode === 0) forwarded = probe.stdout.toString().trim()
+          else await Bun.sleep(250)
+        }
+        expect(forwarded).toBe('served-through-ssh-forward')
+      } finally {
+        // The hand-off: the service comes down and the scratch directory
+        // goes, quietly, so a teardown failure never shadows the assertions.
+        tunnel.kill()
+        await tunnel.exited
+        await execUbuntuQuiet(`docker stop ${httpd} > /dev/null`)
+        await execUbuntuQuiet('rm --recursive --force /nix/ubuntu/embedded-port')
+      }
+    }, 240_000)
+
     test('the daemon is left running for the restart and recreate tests', async () => {
       expect(await execUbuntu('dockerd-ctl status')).toMatch(
         /^running \(pid=\d+, host=unix:\/\/\/run\/user\/1000\/docker\.sock\)$/,
       )
-    }, 60_000)
+      // Both markers intact after the lifecycle dance: the stop, restart and
+      // crash recovery above replaced the daemon process, never its data —
+      // the built image and the named volume live on the /nix volume.
+      expect(await execUbuntu(`docker run --rm ${builtImage} cat /marker`)).toBe('built-by-the-tests')
+      expect(
+        await execUbuntu(`docker run --rm --volume ${markerVolume}:/data alpine:3.21 cat /data/sentinel.txt`),
+      ).toBe('survives-recreate')
+    }, 180_000)
 
     afterAll(async () => {
       // Nothing but the daemon and the two markers carries past the block:
