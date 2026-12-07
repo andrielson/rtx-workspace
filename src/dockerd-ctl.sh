@@ -272,10 +272,10 @@ main() {
   case "${subcommand}" in
     start)
       require_consistent_host
-      cmd_start "$@"
+      cmd_start
       ;;
     stop)
-      cmd_stop "$@"
+      cmd_stop
       ;;
     restart)
       # The host check precedes the stop: a refusal must never leave the
@@ -286,9 +286,11 @@ main() {
       ;;
     status)
       require_consistent_host
-      cmd_status "$@"
+      cmd_status
       ;;
     logs)
+      # The only subcommand with arguments of its own: extras ride through
+      # to tail.
       cmd_logs "$@"
       ;;
     *)
