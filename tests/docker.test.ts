@@ -43,6 +43,40 @@ const bootstrapMarker = 'Installing the default Nix profile'
 // matches read it the same either way.
 const fnmBin = (name: string) => new RegExp(`^/run/user/1000/fnm_multishells/\\S*/bin/${name}$`, 'm')
 
+// The double-nesting gate, decided once at load: a suite run from inside a
+// workspace talks to the rootless Embedded daemon, and a rootless daemon
+// cannot host a nested one (the inner /etc/subuid range lies outside the
+// outer user namespace's mapped range — newuidmap fails), so the
+// Embedded-daemon tests can only run where the serving daemon is rootful.
+// One docker info probe decides; the template rides a variable because Bun
+// Shell would read the braces as its own expansion syntax. When the serving
+// daemon reports rootless, exactly the Embedded-daemon tests skip with the
+// reason printed below and everything else runs; when CI is set, the same
+// condition throws instead, so the gate of record can never silently drop
+// them. A failed probe (no reachable daemon at all) is never a skip: the
+// flag stays down and the suite fails naturally at its first Docker
+// command. The flag is the gate's reusable form, at both granularities the
+// Embedded-daemon tests need: describe.skipIf(servingDaemonRootless) gates
+// the whole `Embedded daemon` block, and test.skipIf(servingDaemonRootless)
+// gates the single Embedded-daemon tests the later blocks carry beside
+// their pre-existing tests.
+const securityOptionsTemplate = '{{json .SecurityOptions}}'
+let servingDaemonRootless = false
+try {
+  servingDaemonRootless = (await $`docker info --format ${securityOptionsTemplate}`.quiet().text()).includes('rootless')
+} catch {
+  // The probe itself failed: not a rootless daemon, therefore nothing to
+  // skip over — the suite's own Docker commands will surface the failure.
+}
+if (servingDaemonRootless && process.env.CI) {
+  throw new Error(
+    'The serving daemon is rootless, so the Embedded daemon tests would skip; CI runs them against a rootful daemon and must never drop them.',
+  )
+}
+if (servingDaemonRootless) {
+  console.log('Serving daemon is rootless: skipping the Embedded daemon tests (double nesting).')
+}
+
 // bun:test kills hooks after 5s by default; the --pull build fetches base
 // images over the network and can take far longer, so every hook carries an
 // explicit timeout.
@@ -497,6 +531,43 @@ describe('Dockerfile', () => {
       expect(await execInWorkspace('stat --format=%a /run/user/1000')).toBe('700')
     })
   })
+
+  // The Runtime posture: the exact outer-container grants the Embedded
+  // daemon needs, read off the one-off container this block already runs
+  // (a compose run of the workspace service, so it carries exactly what the
+  // Tests stack declares). The negative assertions — no host socket mount,
+  // no GroupAdd — belong to the ticket that removes them.
+  describe('runtime posture', () => {
+    const inspectHostConfig = async (field: string) => {
+      const template = `{{json .HostConfig.${field}}}`
+      return JSON.parse(await $`docker inspect --format ${template} ${container}`.text())
+    }
+
+    test('the container is neither privileged nor granted extra capabilities', async () => {
+      expect(await inspectHostConfig('Privileged')).toBe(false)
+      // An unset CapAdd reads as null through the JSON template; either
+      // shape means no capability joins Docker's default set.
+      expect((await inspectHostConfig('CapAdd')) ?? []).toEqual([])
+    })
+
+    test('the AppArmor and seccomp profiles are unconfined', async () => {
+      const securityOpt = (await inspectHostConfig('SecurityOpt')) as string[]
+      expect(securityOpt).toContain('apparmor=unconfined')
+      expect(securityOpt).toContain('seccomp=unconfined')
+    })
+
+    test('systempaths=unconfined leaves no masked or read-only paths', async () => {
+      // Engine does not echo systempaths=unconfined in SecurityOpt: it
+      // materializes as empty MaskedPaths and ReadonlyPaths.
+      expect(await inspectHostConfig('MaskedPaths')).toEqual([])
+      expect(await inspectHostConfig('ReadonlyPaths')).toEqual([])
+    })
+
+    test('/dev/net/tun is among the devices', async () => {
+      const devices = (await inspectHostConfig('Devices')) as Array<{ PathOnHost: string }>
+      expect(devices.some((device) => device.PathOnHost === '/dev/net/tun')).toBe(true)
+    })
+  })
 })
 
 // The user-install block verifies the first-boot flow end to end: the real
@@ -520,6 +591,29 @@ describe('user-install', () => {
   // so PATH resolution is identical to a bare exec.
   const execBare = async (script: string) =>
     $`docker exec ${container} bash -c ${script}`.text().then((stdout) => stdout.trim())
+
+  // The ubuntu-user surface beside execBare (which is root): the Daemon
+  // controller refuses root, so every Embedded-daemon check runs here — as
+  // ubuntu, non-interactively, where the baked image ENV (the PATH hook and
+  // XDG_RUNTIME_DIR/DOCKER_HOST) reaches the command the way a bare exec
+  // delivers it. This is the surface every Embedded-daemon check runs on.
+  const execUbuntu = async (script: string) =>
+    $`docker exec --user ubuntu ${container} bash -c ${script}`.text().then((stdout) => stdout.trim())
+
+  // The nothrow shape of the same ubuntu-user surface, for the checks whose
+  // expected result is a non-zero exit (dockerd-ctl status on a stopped
+  // daemon) and for teardowns that must not mask a failed assertion.
+  const execUbuntuQuiet = async (script: string) =>
+    $`docker exec --user ubuntu ${container} bash -c ${script}`.nothrow().quiet()
+
+  // The two persistence markers the Embedded daemon block leaves behind for
+  // the restart and recreate tests to consume: the tag of the image the
+  // tests built (the `docker build` check builds and runs it) and the name
+  // of the named volume holding a sentinel file. Both derive from the
+  // project identity, like every other Docker-global name the suite makes
+  // up, so parallel worktree runs stay apart.
+  const builtImage = `${project}-built-image`
+  const markerVolume = `${project}-marker-volume`
 
   // The interactive surface: as ubuntu (HOME=/nix/ubuntu from passwd),
   // bash -ic sources ~/.bashrc through its interactive region — where the
@@ -663,9 +757,11 @@ describe('user-install', () => {
     // (four since 3.40.1.1); the gradle row pins the 9 line (the bundle
     // names gradle_9 explicitly, since the pinned registry carries both
     // majors side by side); the yq row asserts the Go implementation (the
-    // nixpkgs yq-go rename gotcha); the compose row pins the CLI plugin
-    // nixpkgs' docker-client bundles (composeSupport) — the workspace speaks
-    // `docker compose` out of the box, not just the bare CLI.
+    // nixpkgs yq-go rename gotcha); the compose and buildx rows pin the CLI
+    // plugins the docker package bundles — the workspace speaks
+    // `docker compose` and `docker buildx` out of the box, not just the
+    // bare CLI — and the dockerd rows prove the daemon half landed: the
+    // Embedded daemon's binaries resolve on PATH right after first boot.
     test.each([
       ['java --version', /GraalVM CE/],
       ['gradle --version', /Gradle 9\.\d+/],
@@ -687,6 +783,9 @@ describe('user-install', () => {
       ['shellcheck --version', /version: \d+\.\d+/],
       ['docker --version', /^Docker version \d+/],
       ['docker compose version', /Docker Compose version v?\d+\.\d+/],
+      ['docker buildx version', /buildx v\d+\.\d+/],
+      ['command -v dockerd', /^\/nix\/ubuntu\/\.nix-profile\/bin\/dockerd$/],
+      ['command -v dockerd-rootless', /^\/nix\/ubuntu\/\.nix-profile\/bin\/dockerd-rootless$/],
       ['fnm --version', /^fnm \d+/],
       ['mise --version', miseVersion],
       ['ffmpeg -version', /^ffmpeg version \d+/],
@@ -1071,6 +1170,117 @@ describe('user-install', () => {
       `)
       expect(output).toContain('Aborting commit due to empty commit message')
       expect(output).not.toContain('unable to start editor')
+    }, 60_000)
+  })
+
+  // The Embedded daemon's tracer bullet — the thinnest complete path
+  // through every layer. The daemon must be off after boot (strictly
+  // on-demand), `dockerd-ctl start` brings it up, and the nested daemon —
+  // sharing the workspace's filesystem — resolves **relative** bind mounts
+  // from /nix/ubuntu, which is exactly what the retired host socket could
+  // never do: a nested `docker run` reads a workspace file and the
+  // workspace reads back a file the container wrote, `docker build` builds
+  // from a relative context, and `docker compose up` starts a service
+  // carrying a relative bind. The block hands the stack on exactly as the
+  // restart and recreate tests need it: the daemon left running and the two
+  // markers in place (the `builtImage` tag and the `markerVolume` volume,
+  // both defined at the user-install level above), and nothing else — the
+  // nested compose service comes down after its check and the scratch
+  // directories go in the afterAll. Every check runs on the ubuntu-user
+  // surface, because the Daemon controller refuses root.
+  describe.skipIf(servingDaemonRootless)('Embedded daemon', () => {
+    test('the daemon is not running after boot', async () => {
+      const status = await execUbuntuQuiet('dockerd-ctl status')
+      expect(status.stdout.toString().trim()).toBe('stopped')
+      expect(status.exitCode).toBe(1)
+    }, 60_000)
+
+    test('dockerd-ctl start brings the daemon up and docker info answers it', async () => {
+      expect(await execUbuntu('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+      // The readiness proof the controller itself waits on: a live server
+      // answering with its version (execUbuntu throws on any failure).
+      expect(await execUbuntu('docker info --format {{.ServerVersion}}')).toMatch(/^\d+\.\d+/)
+    }, 120_000)
+
+    test('a nested docker run reads and writes a relative bind mount from /nix/ubuntu', async () => {
+      // Relative means relative: the exec lands in /nix/ubuntu and the
+      // mount source is ./embedded-run — a path that exists only inside the
+      // workspace, so a host-side daemon would silently mount an empty
+      // auto-created directory and both halves below would fail.
+      const bothWays = await execUbuntu(`cd /nix/ubuntu
+        mkdir --parents embedded-run
+        echo from-the-workspace > embedded-run/in.txt
+        docker run --rm --volume ./embedded-run:/work alpine:3.21 sh -c 'cat /work/in.txt && echo from-the-container > /work/out.txt'
+        cat embedded-run/out.txt`)
+      expect(bothWays).toBe('from-the-workspace\nfrom-the-container')
+    }, 180_000)
+
+    test('docker build builds from a relative context', async () => {
+      // The test Dockerfile carries no # syntax= directive, so BuildKit
+      // pulls no extra frontend; the tag is the image marker the restart
+      // and recreate tests consume (builtImage, defined above).
+      const built = await execUbuntu(`cd /nix/ubuntu
+        mkdir --parents embedded-build
+        printf 'FROM alpine:3.21\\nRUN echo built-by-the-tests > /marker\\n' > embedded-build/Dockerfile
+        docker build --quiet --tag ${builtImage} ./embedded-build > /dev/null
+        docker run --rm ${builtImage} cat /marker`)
+      expect(built).toBe('built-by-the-tests')
+    }, 300_000)
+
+    test('docker compose up starts a service carrying a relative bind mount', async () => {
+      // The compose file's ./ resolves against its own directory inside the
+      // workspace; the daemon shares that filesystem, so the nested service
+      // reads the real file. alpine:3.21 again — the one third-party image
+      // the block pulls, reused by every check; busybox tail has no long
+      // option for -f, and the bare keep-alive command needs one.
+      await execUbuntu(`cd /nix/ubuntu
+        mkdir --parents embedded-compose/www
+        printf 'served-from-the-workspace' > embedded-compose/www/index.txt
+        printf '%s' 'services:
+          web:
+            image: alpine:3.21
+            command: tail -f /dev/null
+            volumes:
+              - type: bind
+                source: ./www
+                target: /data
+                read_only: true
+        ' > embedded-compose/compose.yaml
+        cd embedded-compose
+        docker compose up --detach`)
+      try {
+        expect(await execUbuntu('cd embedded-compose && docker compose exec web cat /data/index.txt')).toBe(
+          'served-from-the-workspace',
+        )
+      } finally {
+        // The handoff contract: the nested service comes down after its
+        // check, so the later blocks inherit a quiet daemon — quietly, so a
+        // teardown failure never shadows the assertion's own failure.
+        await execUbuntuQuiet('cd embedded-compose && docker compose down')
+      }
+    }, 180_000)
+
+    test('the marker volume holds the file the restart and recreate tests read', async () => {
+      await execUbuntu(`docker volume create ${markerVolume} > /dev/null
+        docker run --rm --volume ${markerVolume}:/data alpine:3.21 sh -c "printf 'survives-recreate' > /data/sentinel.txt"`)
+      expect(
+        await execUbuntu(`docker run --rm --volume ${markerVolume}:/data alpine:3.21 cat /data/sentinel.txt`),
+      ).toBe('survives-recreate')
+    }, 120_000)
+
+    test('the daemon is left running for the restart and recreate tests', async () => {
+      expect(await execUbuntu('dockerd-ctl status')).toMatch(
+        /^running \(pid=\d+, host=unix:\/\/\/run\/user\/1000\/docker\.sock\)$/,
+      )
+    }, 60_000)
+
+    afterAll(async () => {
+      // Nothing but the daemon and the two markers carries past the block:
+      // the scratch directories the run, build and compose checks made go
+      // now (quietly — a teardown failure must not shadow a test failure).
+      await execUbuntuQuiet(
+        'rm --recursive --force /nix/ubuntu/embedded-run /nix/ubuntu/embedded-build /nix/ubuntu/embedded-compose',
+      )
     }, 60_000)
   })
 

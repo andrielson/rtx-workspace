@@ -44,8 +44,16 @@ _Avoid_: exceptions, manual installs
 `dockerd-ctl`, the first-party command that starts, stops and inspects the **Embedded daemon** on demand.
 _Avoid_: docker wrapper, dockerd helper, init script
 
+**Embedded daemon**:
+The rootless Docker daemon running inside the workspace as `ubuntu`, on the single `/nix` volume, with no host Docker socket anywhere.
+_Avoid_: DinD daemon, inner daemon, nested daemon
+
+**Runtime posture**:
+The exact outer-container grants the **Embedded daemon** needs — the three unconfined `security_opt` entries and the `/dev/net/tun` device — and nothing more.
+_Avoid_: DinD flags, security flags, privileged mode, host flags
+
 **Image contract**:
-What the workspace image delivers on its own, before the Bootstrap script ever runs: Nix itself (single-user as `ubuntu` under `/nix`), the slim apt runtime baseline, and the sshd/entrypoint/PATH-hook plumbing; the complement of what the first boot installs (the default Nix profile and user state).
+What the workspace image delivers on its own, before the Bootstrap script ever runs: Nix itself (single-user as `ubuntu` under `/nix`), the slim apt runtime baseline, the rootless Docker prerequisites the **Embedded daemon** needs but the read-only Nix store could never carry (the file-capability `uidmap` helpers, the subordinate ID ranges, the writable runtime directory, the two baked Docker environment variables), the **Daemon controller**, and the sshd/entrypoint/PATH-hook plumbing; the complement of what the first boot installs (the default Nix profile and user state).
 _Avoid_: Dockerfile contract, base image contents
 
 **Release**:
