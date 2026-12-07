@@ -33,12 +33,15 @@ const env = {
 // user-install.sh) — its absence proves a boot skipped provisioning.
 const bootstrapMarker = 'Installing the default Nix profile'
 
-// The resolved shape of a binary inside fnm's Node installation: a path
-// under the home whose fnm-controlled directory ends in its /bin name —
-// what `command -v` prints on every surface that activated fnm. The m flag
-// keeps ^/$ per-line for the CRLF the pty surface prints; single-line
+// The resolved shape of a binary inside fnm's Node installation: a path in
+// fnm's per-session multishell directory ending in its /bin name — what
+// `command -v` prints on every surface that activated fnm. fnm places that
+// directory under XDG_RUNTIME_DIR, which the image bakes as /run/user/1000,
+// so the path is the same on every surface; before the image carried the
+// variable, the multishell directory landed under the home instead. The m
+// flag keeps ^/$ per-line for the CRLF the pty surface prints; single-line
 // matches read it the same either way.
-const fnmBin = (name: string) => new RegExp(`^/nix/ubuntu/\\S*fnm\\S*/bin/${name}$`, 'm')
+const fnmBin = (name: string) => new RegExp(`^/run/user/1000/fnm_multishells/\\S*/bin/${name}$`, 'm')
 
 // bun:test kills hooks after 5s by default; the --pull build fetches base
 // images over the network and can take far longer, so every hook carries an
