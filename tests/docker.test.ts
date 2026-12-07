@@ -1371,7 +1371,9 @@ describe('user-install', () => {
   // anyway) and the last vendor bundle (the tail completed, sentinel
   // included). Ruby is the other: its manager never joins the profile
   // union, and the interactive surface its activation wires must resolve
-  // nothing either.
+  // nothing either. The docker bundle is the third: skipped together with
+  // every other bundle, it must still leave a workspace the Embedded
+  // daemon can join later — one manual install away, never locked out.
   describe('bundle skips', () => {
     const skipContainer = `${project}-skip-bundle`
 
@@ -1386,6 +1388,20 @@ describe('user-install', () => {
     // prints without a tty goes to stderr.
     const execSkipInteractive = async (script: string) =>
       $`docker exec --user ubuntu ${skipContainer} bash -ic ${script}`.text().then((stdout) => stdout.trim())
+
+    // The ubuntu-user non-interactive surface bound to the same one-off
+    // container, in the shape of execUbuntu: the Daemon controller refuses
+    // root, so the docker-bundle-skip case's controller checks run here —
+    // as ubuntu, with the baked image ENV and the boot's skip variables
+    // (docker exec carries the container environment) reaching the command.
+    const execSkipUbuntu = async (script: string) =>
+      $`docker exec --user ubuntu ${skipContainer} bash -c ${script}`.text().then((stdout) => stdout.trim())
+
+    // The nothrow shape of the same surface, for the one check whose
+    // expected result is a non-zero exit: dockerd-ctl start refusing to run
+    // while the docker binaries are missing.
+    const execSkipUbuntuQuiet = async (script: string) =>
+      $`docker exec --user ubuntu ${skipContainer} bash -c ${script}`.nothrow().quiet()
 
     // Provisioning gates sshd (the entrypoint execs it only once the
     // bootstrap finishes), so sshd answering inside the container is
@@ -1404,17 +1420,20 @@ describe('user-install', () => {
       }
     }
 
-    // The shared boot shape of both tests: reset the project (volumes
-    // included — the bundle variables shape provisioning only, never a
-    // provisioned volume), then one fresh one-off under the skip variable.
-    const bootSkipContainer = async (skipVariable: string) => {
+    // The shared boot shape of every test in the block: reset the project
+    // (volumes included — the bundle variables shape provisioning only,
+    // never a provisioned volume), then one fresh one-off under the given
+    // skip variables — one --env pair each, so a case can boot with several
+    // bundles off at once.
+    const bootSkipContainer = async (...skipVariables: string[]) => {
       await $`${compose} down --volumes --remove-orphans`.env(env).quiet()
       // compose run (no --no-deps): nginx starts as the run's dependency
       // and serves the Web root this tree built, the one this boot fetches
       // the Bootstrap script from. Defensive teardown first: a failed
       // prior run may have left the container behind.
       await $`docker rm --force --volumes ${skipContainer}`.nothrow().quiet()
-      await $`${compose} run --detach --name ${skipContainer} --env ${skipVariable} workspace`.env(env).quiet()
+      const skipArguments = skipVariables.flatMap((skipVariable) => ['--env', skipVariable])
+      await $`${compose} run --detach --name ${skipContainer} ${skipArguments} workspace`.env(env).quiet()
     }
 
     test('SKIP_USER_INSTALL_JAVA=1 provisions the rest without the java bundle', async () => {
@@ -1463,5 +1482,91 @@ describe('user-install', () => {
         await $`docker rm --force --volumes ${skipContainer}`.nothrow().quiet()
       }
     }, 960_000)
+
+    // The docker bundle skipped is never a lockout: the image alone keeps
+    // the Embedded daemon's inert prerequisites (the Image contract's
+    // rootless groundwork) and both baked variables, the Daemon controller
+    // refuses to act while the binaries are missing — checking the binaries,
+    // never the skip variable — and a later manual install just works, with
+    // the skip still set in the environment. To keep the boot short, every
+    // other skippable bundle is off too: the always-on linux bundle is all
+    // this case needs. Gated like the other Embedded-daemon checks: a
+    // rootless serving daemon cannot host the nested one this case ends by
+    // starting.
+    test.skipIf(servingDaemonRootless)(
+      'SKIP_USER_INSTALL_DOCKER=1 skips the docker bundle and a later manual install still works',
+      async () => {
+        await bootSkipContainer(
+          'SKIP_USER_INSTALL_DOCKER=1',
+          'SKIP_USER_INSTALL_GOLANG=1',
+          'SKIP_USER_INSTALL_JAVA=1',
+          'SKIP_USER_INSTALL_NODE=1',
+          'SKIP_USER_INSTALL_PHP=1',
+          'SKIP_USER_INSTALL_PYTHON=1',
+          'SKIP_USER_INSTALL_RUBY=1',
+          'SKIP_USER_INSTALL_RUST=1',
+          'SKIP_USER_INSTALL_CLAUDE=1',
+          'SKIP_USER_INSTALL_OPENCODE=1',
+          'SKIP_USER_INSTALL_BUN=1',
+        )
+
+        try {
+          await waitForProvisioning()
+
+          // The bootstrap did run — the marker, not the global skip — and
+          // it said so about the skipped bundle, under the exact variable
+          // name.
+          const logs = await $`docker logs ${skipContainer}`.text()
+          expect(logs).toContain(bootstrapMarker)
+          expect(logs).toContain('Skipping the DOCKER bundle (SKIP_USER_INSTALL_DOCKER=1).')
+
+          // None of the bundle's three binaries resolve — the bundle is
+          // what delivers them; the image never carried any.
+          expect(await execSkipUbuntu('command -v docker || true')).toBe('')
+          expect(await execSkipUbuntu('command -v dockerd || true')).toBe('')
+          expect(await execSkipUbuntu('command -v dockerd-rootless || true')).toBe('')
+
+          // The Image contract's inert prerequisites all stayed: the
+          // demoted uidmap helpers with their file capabilities, the ubuntu
+          // subordinate-ID lines, and the runtime directory — everything
+          // the daemon needs that the read-only store could never carry.
+          expect(await execSkipUbuntu('stat --format=%a /usr/bin/newuidmap')).toBe('755')
+          expect(await execSkipUbuntu('getcap /usr/bin/newuidmap')).toBe('/usr/bin/newuidmap cap_setuid=ep')
+          expect(await execSkipUbuntu('stat --format=%a /usr/bin/newgidmap')).toBe('755')
+          expect(await execSkipUbuntu('getcap /usr/bin/newgidmap')).toBe('/usr/bin/newgidmap cap_setgid=ep')
+          expect(await execSkipUbuntu(`grep --count '^ubuntu:' /etc/subuid`)).toBe('1')
+          expect(await execSkipUbuntu(`grep '^ubuntu:' /etc/subuid`)).toBe('ubuntu:100000:65536')
+          expect(await execSkipUbuntu(`grep --count '^ubuntu:' /etc/subgid`)).toBe('1')
+          expect(await execSkipUbuntu(`grep '^ubuntu:' /etc/subgid`)).toBe('ubuntu:100000:65536')
+          expect(await execSkipUbuntu('stat --format=%U:%G /run/user/1000')).toBe('ubuntu:ubuntu')
+          expect(await execSkipUbuntu('stat --format=%a /run/user/1000')).toBe('700')
+
+          // Both baked variables are still exported, so the controller
+          // would reach the daemon's socket the moment the binaries exist.
+          expect(await execSkipUbuntu('printenv XDG_RUNTIME_DIR')).toBe('/run/user/1000')
+          expect(await execSkipUbuntu('printenv DOCKER_HOST')).toBe('unix:///run/user/1000/docker.sock')
+
+          // Until they do, start refuses with the missing-binary message —
+          // not a refusal of the skip variable.
+          const refused = await execSkipUbuntuQuiet('dockerd-ctl start')
+          expect(refused.exitCode).toBe(1)
+          expect(refused.stderr.toString()).toContain(
+            'dockerd-rootless is not on PATH. Install the docker Bundle (nix profile add nixpkgs#docker).',
+          )
+
+          // The escape hatch: install Docker later, as the message says —
+          // and the daemon just works, with the skip variable still set on
+          // this very surface (docker exec carries the container
+          // environment; the controller never looked at it).
+          await execSkipUbuntu('nix profile add nixpkgs#docker')
+          expect(await execSkipUbuntu('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+          expect(await execSkipUbuntu('printenv SKIP_USER_INSTALL_DOCKER')).toBe('1')
+          expect(await execSkipUbuntu('docker info --format {{.ServerVersion}}')).toMatch(/^\d+\.\d+/)
+        } finally {
+          await $`docker rm --force --volumes ${skipContainer}`.nothrow().quiet()
+        }
+      },
+      960_000,
+    )
   })
 })
