@@ -247,6 +247,20 @@ describe('Dockerfile', () => {
       await execInWorkspace('test -d /run/sshd')
     })
 
+    // The Daemon controller is baked at the same 0755 as the entrypoint and
+    // the Environment mirror. Resolution is proven on the barest surface —
+    // a docker exec with no shell and no --user fanfare beyond the ubuntu
+    // it must run as: Docker resolves the binary through the image's own
+    // PATH, and the controller gets past its user check far enough to
+    // answer with the daemonless status (stopped, exit 1 — it must never
+    // report healthy in this daemonless one-off container).
+    test('dockerd-ctl resolves on PATH through a bare docker exec at mode 755', async () => {
+      const status = await $`docker exec --user ubuntu ${container} dockerd-ctl status`.nothrow().quiet()
+      expect(status.stdout.toString().trim()).toBe('stopped')
+      expect(status.exitCode).toBe(1)
+      expect(await execInWorkspace('stat --format=%a /usr/local/bin/dockerd-ctl')).toBe('755')
+    })
+
     test("/nix/ubuntu is ubuntu's home and is owned by ubuntu", async () => {
       expect((await execInWorkspace('getent passwd ubuntu')).split(':')[5]).toBe('/nix/ubuntu')
       expect(await execInWorkspace('stat --format=%U:%G /nix/ubuntu')).toBe('ubuntu:ubuntu')
