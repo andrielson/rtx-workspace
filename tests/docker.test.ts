@@ -1506,6 +1506,51 @@ describe('user-install', () => {
   })
 
   describe('second boot', () => {
+    // The daemon's half of the restart promise (spec decisions 4 and 11): a
+    // restart is a boot — the entrypoint re-runs and never starts the
+    // daemon — and its runtime-directory repair clears exactly the
+    // ephemeral state a same-container restart would leave behind (/run
+    // sits on the writable layer, not a tmpfs), keeping the daemon log as
+    // the one file worth carrying across boots. Gated beside the
+    // pre-existing test below, which must keep running under a rootless
+    // serving daemon.
+    test.skipIf(servingDaemonRootless)(
+      'a restart stops the daemon, cleans the runtime directory, and dockerd-ctl start brings it back',
+      async () => {
+        // The flow's own precondition, never the Embedded daemon block's end
+        // state: the daemon runs so the restart has something to stop.
+        if ((await execUbuntuQuiet('dockerd-ctl status')).exitCode !== 0) {
+          await execUbuntu('dockerd-ctl start')
+        }
+
+        // The restart itself, exactly the way the pre-existing test below
+        // does it: compose restart re-runs the entrypoint in the same
+        // container, and up --wait re-gates on the sshd healthcheck
+        // (stackEnv keeps the create-time config, so no drift recreates it).
+        await $`${compose} restart workspace`.env(env).quiet()
+        await $`${compose} up --detach --wait --wait-timeout 600`.env(stackEnv)
+
+        // The daemon reports stopped — the entrypoint never starts it…
+        const status = await execUbuntuQuiet('dockerd-ctl status')
+        expect(status.stdout.toString().trim()).toBe('stopped')
+        expect(status.exitCode).toBe(1)
+        // …the repair removed the stale socket, PID file and rootlesskit
+        // state directory…
+        const runtimeEntries = (await execUbuntu('ls --almost-all /run/user/1000')).split('\n')
+        expect(runtimeEntries).not.toContain('docker.sock')
+        expect(runtimeEntries).not.toContain('dockerd.pid')
+        expect(runtimeEntries).not.toContain('dockerd-rootless')
+        // …and the daemon log is still there.
+        expect(runtimeEntries).toContain('dockerd.log')
+
+        // One command brings the daemon back. From here on it runs again:
+        // the pre-existing restart test below restarts the container itself
+        // and never touches the daemon, so this leaves it unaffected.
+        expect(await execUbuntu('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+      },
+      300_000,
+    )
+
     test('a restart skips provisioning and comes back with tools intact', async () => {
       // The entrypoint's already-bootstrapped detection (bun on PATH — the
       // default ENTRYPOINT_USER_INSTALL_CHECK sentinel) must skip the
@@ -1581,6 +1626,55 @@ describe('user-install', () => {
       // …and a representative tool runs.
       expect(await execBare('java --version')).toMatch(/GraalVM CE/)
     }, 300_000)
+
+    // The daemon's half of the persistence promise (spec decision 11): the
+    // kept /nix volume carries everything the Embedded daemon stored there,
+    // so recreating the container keeps both markers — the built image and
+    // the named volume — while the fresh container's runtime directory
+    // starts clean (/run comes from the image, not the old container's
+    // writable layer) and the daemon again takes one command to come back.
+    // Gated beside the pre-existing test above, which must keep running
+    // under a rootless serving daemon.
+    test.skipIf(servingDaemonRootless)(
+      'down keeping volumes, then up, boots with a clean runtime directory and the daemon markers intact',
+      async () => {
+        // The flow's own precondition, never the earlier block's end state
+        // or the test beside this one: the daemon runs while the container
+        // is torn down, the way a developer's recreate finds it.
+        if ((await execUbuntuQuiet('dockerd-ctl status')).exitCode !== 0) {
+          await execUbuntu('dockerd-ctl start')
+        }
+
+        // No --volumes: the named nix volume is exactly what must survive.
+        await $`${compose} down --remove-orphans`.env(stackEnv).quiet()
+        await $`${compose} up --detach --wait --wait-timeout 600`.env(stackEnv).quiet()
+
+        // The recreate brought a new container with a new published port;
+        // refresh it here so anything after this block that needs the SSH
+        // surface reads today's mapping, not the first boot's.
+        const republished = (await $`${compose} port workspace 22`.env(stackEnv).text()).trim()
+        expect(republished).toMatch(/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/)
+        sshPort = republished.split(':')[1] ?? ''
+
+        // The fresh container's runtime directory starts clean — nothing in
+        // it, the daemon's ephemeral state included.
+        expect(await execUbuntu('ls --almost-all /run/user/1000')).toBe('')
+
+        // One command brings the daemon back on the kept volume…
+        expect(await execUbuntu('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+        // …and both markers the Embedded daemon block left are still there:
+        // the built image (a missing one would fail the run with a pull
+        // error) still prints its marker…
+        expect(await execUbuntu(`docker run --rm ${builtImage} cat /marker`)).toBe('built-by-the-tests')
+        // …and a container mounting the named volume still finds the file.
+        expect(
+          await execUbuntu(`docker run --rm --volume ${markerVolume}:/data alpine:3.21 cat /data/sentinel.txt`),
+        ).toBe('survives-recreate')
+        // Hand-off to bundle skips below: the daemon runs and both markers
+        // are intact — that block tears the volume down at its end.
+      },
+      300_000,
+    )
   })
 
   // The bundle gates end to end: a fresh volume provisioned with one
