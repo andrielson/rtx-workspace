@@ -48,6 +48,28 @@ services:
       SSH_AUTHORIZED_KEY: ${SSH_AUTHORIZED_KEY:-}
       MIRROR_PROBE: ${MIRROR_PROBE:-}
       SKIP_GIT_USER_SIGNING_KEY: ${SKIP_GIT_USER_SIGNING_KEY:-}
+    # The Runtime posture: the exact outer-container grants the Embedded
+    # daemon needs, and nothing more — no privileged: true (PID 1 is sshd,
+    # and privileged would hand it host-root capabilities and every host
+    # device) and no cap_add (the image's file-capability newuidmap and
+    # newgidmap need only CAP_SETUID/CAP_SETGID, already in Docker's default
+    # capability set). Each grant maps to one thing the nested rootless
+    # stack cannot do without: apparmor=unconfined — the docker-default
+    # profile denies the mounts rootlesskit performs; seccomp=unconfined —
+    # the default profile filters the syscall trail of the user-namespace
+    # setup; systempaths=unconfined — /proc and /sys stay unmasked (Engine
+    # materializes this as empty MaskedPaths/ReadonlyPaths), so the nested
+    # daemon's mount("proc") is not rejected as too revealing; and the
+    # /dev/net/tun device — slirp4netns's TAP device, the nested containers'
+    # userland networking.
+    security_opt:
+      - apparmor=unconfined
+      - seccomp=unconfined
+      - systempaths=unconfined
+    devices:
+      - source: /dev/net/tun
+        target: /dev/net/tun
+        permissions: rwm
     volumes:
       - type: bind
         source: /var/run/docker.sock
