@@ -111,6 +111,11 @@ COPY --link --from=scratch-nix /nix /__SCRATCH__/nix
 
 COPY --link docker-entrypoint.sh /__SCRATCH__/usr/local/bin/docker-entrypoint
 
+# The Daemon controller: starts, stops and inspects the workspace's embedded
+# rootless Docker daemon on demand (the daemon itself arrives with the
+# docker Bundle at first boot).
+COPY --link dockerd-ctl.sh /__SCRATCH__/usr/local/bin/dockerd-ctl
+
 # The Environment mirror the entrypoint runs as ubuntu at every boot.
 COPY --link home-env-mirror.sh /__SCRATCH__/usr/local/bin/home-env-mirror
 
@@ -128,6 +133,7 @@ RUN chown --recursive ubuntu:ubuntu /__SCRATCH__/nix \
   && chmod --recursive go-w /__SCRATCH__/nix/ubuntu/ \
   && chmod --verbose 0755 \
     /__SCRATCH__/usr/local/bin/docker-entrypoint \
+    /__SCRATCH__/usr/local/bin/dockerd-ctl \
     /__SCRATCH__/usr/local/bin/home-env-mirror \
     /__SCRATCH__/etc/profile.d/*
 
