@@ -1,6 +1,6 @@
 # rtx-workspace
 
-A container-based remote development workspace: one GPU-enabled Linux container the developer SSHes into, which fetches first-boot install assets from an nginx sibling. This context covers how the image and its Tests stack are described.
+A container-based remote development workspace: one Linux container the developer SSHes into, which fetches first-boot install assets from an nginx sibling. This context covers how the image and its Tests stack are described.
 
 ## Language
 
@@ -9,7 +9,7 @@ The compose file under `tests/`; declared in full (no extends) with a throwaway 
 _Avoid_: test compose, CI stack
 
 **Web root**:
-The nginx document root (`/usr/share/nginx/html/`) from which workspaces fetch the Bootstrap script at first boot; in-repo, the Tests stack's baked nginx image is the only mechanism that populates it (bind sources resolve daemon-side, where the repo's `/nix` volume paths do not exist) — any real deployment provides its own server.
+The nginx document root (`/usr/share/nginx/html/`) from which workspaces fetch the Bootstrap script at first boot; in-repo, the Tests stack's baked nginx image is the only mechanism that populates it (a build context, unlike a bind, works wherever the suite's daemon runs — ADR 0004) — any real deployment provides its own server.
 _Avoid_: static files, www
 
 **Bootstrap script**:
@@ -40,8 +40,20 @@ _Avoid_: tool set, package list
 The tools deliberately installed outside the read-only Nix store, each through its bundle's install step: uv and the Python it manages (`python`) through uv's official installer, the self-updating agent CLIs (`claude`, `opencode`) through their vendor scripts, the Atlassian TWG CLI (`twg`) through Atlassian's installer — riding the always-on `linux` bundle, so gated by no skip variable — Node through fnm — interactive-only, as nvm was (`node`) — Ruby through mise — interactive-only, as Node is (`ruby`; mise itself rides the Default profile, store-safe because the nixpkgs package ships the marker that disables its self-update, and the Rubies it manages land in `~/.local/share/mise`) — and Bun and Rust through their vendor installers (`bun`, `rust` — bun.sh and rustup both move faster than a pinned profile and self-update).
 _Avoid_: exceptions, manual installs
 
+**Daemon controller**:
+`dockerd-ctl`, the first-party command that starts, stops and inspects the **Embedded daemon** on demand.
+_Avoid_: docker wrapper, dockerd helper, init script
+
+**Embedded daemon**:
+The rootless Docker daemon running inside the workspace as `ubuntu`, on the single `/nix` volume, with no host Docker socket anywhere.
+_Avoid_: DinD daemon, inner daemon, nested daemon
+
+**Runtime posture**:
+The exact outer-container grants the **Embedded daemon** needs — the three unconfined `security_opt` entries and the `/dev/net/tun` device — and nothing more.
+_Avoid_: DinD flags, security flags, privileged mode, host flags
+
 **Image contract**:
-What the workspace image delivers on its own, before the Bootstrap script ever runs: Nix itself (single-user as `ubuntu` under `/nix`), the slim apt runtime baseline, and the sshd/entrypoint/PATH-hook plumbing; the complement of what the first boot installs (the default Nix profile and user state).
+What the workspace image delivers on its own, before the Bootstrap script ever runs: Nix itself (single-user as `ubuntu` under `/nix`), the slim apt runtime baseline, the rootless Docker prerequisites the **Embedded daemon** needs but the read-only Nix store could never carry (the file-capability `uidmap` helpers, the subordinate ID ranges, the writable runtime directory, the two baked Docker environment variables), the **Daemon controller**, and the sshd/entrypoint/PATH-hook plumbing; the complement of what the first boot installs (the default Nix profile and user state).
 _Avoid_: Dockerfile contract, base image contents
 
 **Release**:

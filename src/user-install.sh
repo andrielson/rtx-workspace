@@ -331,7 +331,12 @@ install_nix_profile() {
     nixpkgs#zstd
   )
 
-  bundle_packages DOCKER nixpkgs#docker-client
+  # The full Docker package, not the bare client: the workspace runs its own
+  # rootless Embedded daemon, so the bundle must deliver dockerd and
+  # dockerd-rootless (with rootlesskit and slirp4netns) beside the CLI and
+  # its compose and buildx plugins — self-sufficient on both architectures,
+  # and all of it store-safe, so no Carve-outs.
+  bundle_packages DOCKER nixpkgs#docker
   bundle_packages GOLANG nixpkgs#go
   # gradle_9, not gradle: the pinned registry carries both majors side by
   # side (the default attribute follows the 8 line), and this workspace

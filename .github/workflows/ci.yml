@@ -136,6 +136,17 @@ jobs:
         run: docker build --cache-from ghcr.io/andrielson/rtx-workspace:latest --tag rtx-workspace:latest src
       - name: Install dependencies
         run: bun install --frozen-lockfile
+      # The Ubuntu 24.04+ runner kernel enforces
+      # kernel.apparmor_restrict_unprivileged_userns=1: AppArmor moves every
+      # unprivileged clone(CLONE_NEWUSER) — rootlesskit's inside the
+      # container included, whatever the container's own posture — into the
+      # denying unprivileged_userns profile, so neither apparmor=unconfined
+      # nor privileged: true bypasses it. Lowering the sysctl is the one
+      # host-side grant the Embedded daemon needs on the gate of record, and
+      # the step stays strict on purpose: without it every Embedded-daemon
+      # test dies on the namespace creation, which must fail the job.
+      - name: Allow unprivileged user namespaces for the Embedded daemon
+        run: sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the suite
         id: suite
         continue-on-error: true
@@ -206,7 +217,7 @@ jobs:
             ghcr.io/andrielson/rtx-workspace:latest
           labels: |
             org.opencontainers.image.title=rtx-workspace
-            org.opencontainers.image.description=A GPU-capable remote development workspace delivered as a Docker image
+            org.opencontainers.image.description=A remote development workspace delivered as a Docker image
             org.opencontainers.image.version=v${{ steps.version.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}

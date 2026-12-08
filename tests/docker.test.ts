@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { $ } from 'bun'
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { connect as netConnect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -20,25 +21,81 @@ console.log(`Tests stack project: ${project}`)
 // the Tests compose file plus the shared project name. Bun Shell expands an
 // interpolated array into separate arguments.
 const compose = ['docker', 'compose', '--file', 'tests/docker-compose.yml', '--project-name', project]
-// The Tests compose file lives under tests/, so compose would look for its
-// interpolation .env there (the identity record above) — inject the
-// socket's real GID through the process env instead (it wins over any .env
-// file).
-const env = {
-  ...process.env,
-  DOCKER_GID: String(statSync('/var/run/docker.sock').gid),
-}
+// The environment every stack command carries: the process's own,
+// unchanged — compose reads its interpolation variables (the suite's
+// throwaway SSH key, the mirror probe) from the invoking environment.
+// The host socket left with Docker-out-of-Docker, so nothing needs
+// injecting here anymore.
+const env = { ...process.env }
 
 // The Bootstrap script's distinctive first log line (install_nix_profile in
 // user-install.sh) — its absence proves a boot skipped provisioning.
 const bootstrapMarker = 'Installing the default Nix profile'
 
-// The resolved shape of a binary inside fnm's Node installation: a path
-// under the home whose fnm-controlled directory ends in its /bin name —
-// what `command -v` prints on every surface that activated fnm. The m flag
-// keeps ^/$ per-line for the CRLF the pty surface prints; single-line
+// The resolved shape of a binary inside fnm's Node installation: a path in
+// fnm's per-session multishell directory ending in its /bin name — what
+// `command -v` prints on every surface that activated fnm. fnm places that
+// directory under XDG_RUNTIME_DIR, which the image bakes as /run/user/1000,
+// so the path is the same on every surface; before the image carried the
+// variable, the multishell directory landed under the home instead. The m
+// flag keeps ^/$ per-line for the CRLF the pty surface prints; single-line
 // matches read it the same either way.
-const fnmBin = (name: string) => new RegExp(`^/nix/ubuntu/\\S*fnm\\S*/bin/${name}$`, 'm')
+const fnmBin = (name: string) => new RegExp(`^/run/user/1000/fnm_multishells/\\S*/bin/${name}$`, 'm')
+
+// The double-nesting gate, decided once at load: a suite run from inside a
+// workspace talks to the rootless Embedded daemon, and a rootless daemon
+// cannot host an Embedded daemon inside its own containers (the inner
+// /etc/subuid range lies outside the outer user namespace's mapped range —
+// newuidmap fails), so the Embedded-daemon tests can only run where the
+// serving daemon is rootful.
+// One docker info probe decides; the template rides a variable because Bun
+// Shell would read the braces as its own expansion syntax. When the serving
+// daemon reports rootless, exactly the Embedded-daemon tests skip with the
+// reason printed below and everything else runs; when CI is set, the same
+// condition throws instead, so the gate of record can never silently drop
+// them. A failed probe (no reachable daemon at all) is never a skip: the
+// flag stays down and the suite fails naturally at its first Docker
+// command. The flag is the gate's reusable form, at both granularities the
+// Embedded-daemon tests need: describe.skipIf(servingDaemonRootless) gates
+// the whole `Embedded daemon` block, and test.skipIf(servingDaemonRootless)
+// gates the single Embedded-daemon tests the later blocks carry beside
+// their pre-existing tests.
+const securityOptionsTemplate = '{{json .SecurityOptions}}'
+let servingDaemonRootless = false
+try {
+  servingDaemonRootless = (await $`docker info --format ${securityOptionsTemplate}`.quiet().text()).includes('rootless')
+} catch {
+  // The probe itself failed: not a rootless daemon, therefore nothing to
+  // skip over — the suite's own Docker commands will surface the failure.
+}
+if (servingDaemonRootless && process.env.CI) {
+  throw new Error(
+    'The serving daemon is rootless, so the Embedded daemon tests would skip; CI runs them against a rootful daemon and must never drop them.',
+  )
+}
+if (servingDaemonRootless) {
+  console.log('Serving daemon is rootless: skipping the Embedded daemon tests (double nesting).')
+}
+
+// The one sshd-readiness poll, shared by every boot the suite waits on
+// outside compose's `up --wait` gate. The entrypoint execs sshd only after
+// the boot's own steps (the runtime-directory repair, the nginx wait,
+// provisioning or its skip), so sshd answering on /dev/tcp — the same probe
+// the Tests stack's healthcheck uses — is the boot-done probe. bash has no
+// long form for -c, and nothrow() resolves the exit code instead of
+// throwing on the failed probes that make up the polling. The budget is
+// the caller's: seconds for a skipped boot, the provisioning window for a
+// bootstrap run.
+const waitForSshd = async (bootingContainer: string, budgetMs: number) => {
+  const probe = 'exec 3<>/dev/tcp/127.0.0.1/22'
+  const probeOk = async () =>
+    (await $`docker exec ${bootingContainer} bash -c ${probe}`.nothrow().quiet()).exitCode === 0
+  const deadline = Date.now() + budgetMs
+  while (!(await probeOk())) {
+    if (Date.now() > deadline) throw new Error(`sshd never came up in ${bootingContainer}`)
+    await Bun.sleep(1_000)
+  }
+}
 
 // bun:test kills hooks after 5s by default; the --pull build fetches base
 // images over the network and can take far longer, so every hook carries an
@@ -122,9 +179,13 @@ describe('Dockerfile', () => {
   })
 
   describe('retired toolchains and managers', () => {
-    // command -v returns non-zero when the command is absent, which would
-    // throw inside execInWorkspace; `|| true` keeps the empty string as the
-    // assertion input.
+    // None of these resolve in the bare image: every toolchain and its
+    // manager arrive with the default Nix profile at first boot — Docker
+    // included, dockerd and dockerd-rootless beside its client in the
+    // docker Bundle — and sudo is retired outright. command -v returns
+    // non-zero when the command is absent, which would throw inside
+    // execInWorkspace; `|| true` keeps the empty string as the assertion
+    // input.
     test.each([
       'rustup',
       'rustc',
@@ -133,6 +194,8 @@ describe('Dockerfile', () => {
       'bun',
       'bunx',
       'docker',
+      'dockerd',
+      'dockerd-rootless',
       'shellcheck',
       'shfmt',
       'brew',
@@ -164,15 +227,23 @@ describe('Dockerfile', () => {
     // knobs. COREPACK_ENABLE_DOWNLOAD_PROMPT rides the same reasoning:
     // corepack downloads its package managers outside the store too, and
     // the prompt must stay off so a first download never blocks a
-    // non-TTY shell.
+    // non-TTY shell. XDG_RUNTIME_DIR and DOCKER_HOST are baked for the
+    // same user-independent reason: the rootless daemon's runtime
+    // directory and socket are fixed properties of the image (ubuntu is
+    // uid 1000), so every surface — the Environment mirror's projection
+    // and a bare docker exec alike — reaches the daemon with no
+    // per-surface wiring, while a Compose environment: override still
+    // wins over both.
     test.each([
       ['COREPACK_ENABLE_DOWNLOAD_PROMPT', '0'],
+      ['DOCKER_HOST', 'unix:///run/user/1000/docker.sock'],
       ['UV_COMPILE_BYTECODE', '1'],
       ['UV_MALWARE_CHECK', '1'],
       ['UV_MANAGED_PYTHON', '1'],
       ['UV_PREVIEW_FEATURES', 'python-install-default'],
       ['UV_PYTHON', '3.14'],
       ['UV_TORCH_BACKEND', 'cpu'],
+      ['XDG_RUNTIME_DIR', '/run/user/1000'],
     ])('%s keeps its default', async (name, expected) => {
       expect(await execInWorkspace(`printenv ${name}`)).toBe(expected)
     })
@@ -228,6 +299,20 @@ describe('Dockerfile', () => {
 
     test('/run/sshd is a directory', async () => {
       await execInWorkspace('test -d /run/sshd')
+    })
+
+    // The Daemon controller is baked at the same 0755 as the entrypoint and
+    // the Environment mirror. Resolution is proven on the barest surface —
+    // a docker exec with no shell and no --user fanfare beyond the ubuntu
+    // it must run as: Docker resolves the binary through the image's own
+    // PATH, and the controller gets past its user check far enough to
+    // answer with the daemonless status (stopped, exit 1 — it must never
+    // report healthy in this daemonless one-off container).
+    test('dockerd-ctl resolves on PATH through a bare docker exec at mode 755', async () => {
+      const status = await $`docker exec --user ubuntu ${container} dockerd-ctl status`.nothrow().quiet()
+      expect(status.stdout.toString().trim()).toBe('stopped')
+      expect(status.exitCode).toBe(1)
+      expect(await execInWorkspace('stat --format=%a /usr/local/bin/dockerd-ctl')).toBe('755')
     })
 
     test("/nix/ubuntu is ubuntu's home and is owned by ubuntu", async () => {
@@ -315,18 +400,10 @@ describe('Dockerfile', () => {
         .quiet()
 
       try {
-        // Poll until sshd answers inside the container (the same probe the
-        // Tests stack's healthcheck uses); bash has no long form for -c, and
-        // nothrow() resolves the exit code instead of throwing on a failed
-        // probe.
-        const probe = 'exec 3<>/dev/tcp/127.0.0.1/22'
-        const probeOk = async () =>
-          (await $`docker exec ${skipContainer} bash -c ${probe}`.nothrow().quiet()).exitCode === 0
-        const deadline = Date.now() + 30_000
-        while (!(await probeOk())) {
-          if (Date.now() > deadline) throw new Error(`sshd never came up in ${skipContainer}`)
-          await Bun.sleep(1_000)
-        }
+        // Poll until sshd answers inside the container: sshd is the boot's
+        // last step, so it is the skip-path boot-done probe (waitForSshd
+        // above runs it; the budget stays short — nothing is provisioned).
+        await waitForSshd(skipContainer, 30_000)
 
         // sshd answering with neither the bootstrap's marker line nor the
         // nginx wait line: the skip bypassed provisioning before any wait.
@@ -335,6 +412,53 @@ describe('Dockerfile', () => {
         expect(logs).not.toContain('Waiting for ')
       } finally {
         await $`docker rm --force --volumes ${skipContainer}`.nothrow().quiet()
+      }
+    }, 60_000)
+
+    test('the entrypoint repairs a degraded runtime directory', async () => {
+      const repairContainer = `${project}-runtime-repair`
+      // Defensive teardown first: a failed prior run may have left it behind.
+      await $`docker rm --force --volumes ${repairContainer}`.nothrow().quiet()
+
+      // The damage a same-container restart leaves behind (where /run sits
+      // on the writable layer rather than a tmpfs): the runtime directory
+      // with the wrong owner and mode, the stale daemon files — PID file,
+      // socket, rootlesskit state directory — and the daemon log the
+      // repair must keep. The real entrypoint is exec'd after planting, so
+      // the boot itself does the repair: no arguments, so main runs; no
+      // deps, so nginx is absent — the skip keeps the boot from waiting
+      // on it.
+      const plantDamage = `mkdir --parents /run/user/1000
+        printf '%s\\n' 999999 > /run/user/1000/dockerd.pid
+        touch /run/user/1000/docker.sock
+        mkdir --parents /run/user/1000/dockerd-rootless
+        printf '%s\\n' 'level=info msg=stale-daemon-log' > /run/user/1000/dockerd.log
+        chown root:root /run/user/1000
+        chmod 0755 /run/user/1000
+        exec docker-entrypoint`
+
+      await $`${compose} run --detach --name ${repairContainer} --no-deps --entrypoint bash --env SKIP_USER_INSTALL=1 workspace -c ${plantDamage}`
+        .env(env)
+        .quiet()
+
+      try {
+        // Poll until sshd answers inside the container: sshd only comes up
+        // once the entrypoint's boot — and its repair — has run
+        // (waitForSshd above runs the probe).
+        await waitForSshd(repairContainer, 30_000)
+
+        // The repaired state, asserted from outside: owner and mode
+        // re-asserted, the stale daemon files gone, the daemon log kept
+        // whole. bash -c because stat/ls run one at a time otherwise; the
+        // runtime directory must hold nothing but the log.
+        const inRepair = async (script: string) =>
+          $`docker exec ${repairContainer} bash -c ${script}`.text().then((stdout) => stdout.trim())
+        expect(await inRepair('stat --format=%U:%G /run/user/1000')).toBe('ubuntu:ubuntu')
+        expect(await inRepair('stat --format=%a /run/user/1000')).toBe('700')
+        expect(await inRepair('ls --almost-all /run/user/1000')).toBe('dockerd.log')
+        expect(await inRepair('cat /run/user/1000/dockerd.log')).toContain('msg=stale-daemon-log')
+      } finally {
+        await $`docker rm --force --volumes ${repairContainer}`.nothrow().quiet()
       }
     }, 60_000)
   })
@@ -357,6 +481,116 @@ describe('Dockerfile', () => {
         expect(await execInWorkspace(`dpkg-query --show ${pkg}`)).toMatch(new RegExp(`^${pkg}(:\\S+)?\\s`))
       },
     )
+  })
+
+  // The rootless Docker prerequisites: inert until first boot installs the
+  // daemon through the docker Bundle, yet everything the Embedded daemon
+  // needs that the read-only Nix store could never carry — setuid or
+  // file-capability binaries (uidmap's helpers, demoted to file
+  // capabilities below), the subordinate ID ranges those helpers map the
+  // nested containers into, and a writable runtime directory for the
+  // daemon's socket, PID file and state.
+  describe('rootless Docker prerequisites', () => {
+    test.each(['uidmap', 'libcap2-bin'])('package %s is installed', async (pkg) => {
+      // dpkg-query exits non-zero (and throws here) when the package is
+      // absent, so resolving at all is the check; the arch qualifier
+      // (:amd64/:arm64) rides along in the package column.
+      expect(await execInWorkspace(`dpkg-query --show ${pkg}`)).toMatch(new RegExp(`^${pkg}(:\\S+)?\\s`))
+    })
+
+    // Ubuntu ships both helpers 4755 (setuid-root); the image demotes them
+    // to plain 0755. Inside a non-privileged container a setuid-root
+    // helper fails with EPERM (it runs as euid 0, not as the user
+    // namespace's owner), while the converted pair runs as ubuntu holding
+    // only CAP_SETUID/CAP_SETGID — both already in Docker's default
+    // capability set, which is why neither privileged: true nor cap_add
+    // is ever needed.
+    test.each(['newuidmap', 'newgidmap'])('%s is mode 755 with no setuid bit', async (binary) => {
+      expect(await execInWorkspace(`stat --format=%a /usr/bin/${binary}`)).toBe('755')
+    })
+
+    test.each([
+      ['/usr/bin/newuidmap', 'cap_setuid=ep'],
+      ['/usr/bin/newgidmap', 'cap_setgid=ep'],
+    ])('%s carries %s as a file capability', async (binary, capability) => {
+      // getcap prints "<path> <capability>" for a file that carries one.
+      expect(await execInWorkspace(`getcap ${binary}`)).toBe(`${binary} ${capability}`)
+    })
+
+    // Rootlesskit maps the nested containers' UIDs/GIDs from ubuntu's
+    // 65,536-ID subordinate range; the base image ships the line already,
+    // so the image's guarded provisioning must never append a duplicate —
+    // exactly one line, not merely a present one.
+    test.each(['/etc/subuid', '/etc/subgid'])('%s carries exactly one ubuntu line', async (file) => {
+      expect(await execInWorkspace(`grep --count '^ubuntu:' ${file}`)).toBe('1')
+      expect(await execInWorkspace(`grep '^ubuntu:' ${file}`)).toBe('ubuntu:100000:65536')
+    })
+
+    // The daemon's runtime directory (the baked XDG_RUNTIME_DIR): ubuntu's
+    // own, closed to everyone else — the socket, PID file and rootlesskit
+    // state directory live there.
+    test('/run/user/1000 is ubuntu-owned with mode 700', async () => {
+      expect(await execInWorkspace('stat --format=%U:%G /run/user/1000')).toBe('ubuntu:ubuntu')
+      expect(await execInWorkspace('stat --format=%a /run/user/1000')).toBe('700')
+    })
+  })
+
+  // The Runtime posture: the exact outer-container grants the Embedded
+  // daemon needs, read off the one-off container this block already runs
+  // (a compose run of the workspace service, so it carries exactly what the
+  // Tests stack declares) — and the negatives that keep the retired
+  // Docker-out-of-Docker shape out: no host socket mount, no GroupAdd.
+  describe('runtime posture', () => {
+    const inspectHostConfig = async (field: string) => {
+      const template = `{{json .HostConfig.${field}}}`
+      return JSON.parse(await $`docker inspect --format ${template} ${container}`.text())
+    }
+
+    test('the container is neither privileged nor granted extra capabilities', async () => {
+      expect(await inspectHostConfig('Privileged')).toBe(false)
+      // An unset CapAdd reads as null through the JSON template; either
+      // shape means no capability joins Docker's default set.
+      expect((await inspectHostConfig('CapAdd')) ?? []).toEqual([])
+    })
+
+    test('the AppArmor and seccomp profiles are unconfined', async () => {
+      const securityOpt = (await inspectHostConfig('SecurityOpt')) as string[]
+      expect(securityOpt).toContain('apparmor=unconfined')
+      expect(securityOpt).toContain('seccomp=unconfined')
+    })
+
+    test('systempaths=unconfined leaves no masked or read-only paths', async () => {
+      // Engine does not echo systempaths=unconfined in SecurityOpt: it
+      // materializes as empty MaskedPaths and ReadonlyPaths.
+      expect(await inspectHostConfig('MaskedPaths')).toEqual([])
+      expect(await inspectHostConfig('ReadonlyPaths')).toEqual([])
+    })
+
+    test('/dev/net/tun is among the devices', async () => {
+      const devices = (await inspectHostConfig('Devices')) as Array<{ PathOnHost: string }>
+      expect(devices.some((device) => device.PathOnHost === '/dev/net/tun')).toBe(true)
+    })
+
+    // The host socket bind was the Docker-out-of-Docker channel; with the
+    // Embedded daemon the only mounts left are the stack's own (the nix
+    // volume), so the socket must not reappear among them.
+    test('no host Docker socket is mounted', async () => {
+      // The template rides a variable, like every inspect above: Bun Shell
+      // would read the literal braces as its own expansion syntax.
+      const template = '{{json .Mounts}}'
+      const mounts = JSON.parse(await $`docker inspect --format ${template} ${container}`.text()) as Array<{
+        Destination: string
+      }>
+      expect(mounts.some((mount) => mount.Destination === '/var/run/docker.sock')).toBe(false)
+    })
+
+    test('no supplementary group is added to the container', async () => {
+      // The GroupAdd grant existed to reach the host socket's GID; with the
+      // socket gone it has no reason to come back. An unset GroupAdd reads
+      // as null through the JSON template — either unset or empty means no
+      // group joins the container's process tree.
+      expect((await inspectHostConfig('GroupAdd')) ?? []).toEqual([])
+    })
   })
 })
 
@@ -382,6 +616,29 @@ describe('user-install', () => {
   const execBare = async (script: string) =>
     $`docker exec ${container} bash -c ${script}`.text().then((stdout) => stdout.trim())
 
+  // The ubuntu-user surface beside execBare (which is root): the Daemon
+  // controller refuses root, so every Embedded-daemon check runs here — as
+  // ubuntu, non-interactively, where the baked image ENV (the PATH hook and
+  // XDG_RUNTIME_DIR/DOCKER_HOST) reaches the command the way a bare exec
+  // delivers it. This is the surface every Embedded-daemon check runs on.
+  const execUbuntu = async (script: string) =>
+    $`docker exec --user ubuntu ${container} bash -c ${script}`.text().then((stdout) => stdout.trim())
+
+  // The nothrow shape of the same ubuntu-user surface, for the checks whose
+  // expected result is a non-zero exit (dockerd-ctl status on a stopped
+  // daemon) and for teardowns that must not mask a failed assertion.
+  const execUbuntuQuiet = async (script: string) =>
+    $`docker exec --user ubuntu ${container} bash -c ${script}`.nothrow().quiet()
+
+  // The two persistence markers the Embedded daemon block leaves behind for
+  // the restart and recreate tests to consume: the tag of the image the
+  // tests built (the `docker build` check builds and runs it) and the name
+  // of the named volume holding a sentinel file. Both derive from the
+  // project identity, like every other Docker-global name the suite makes
+  // up, so parallel worktree runs stay apart.
+  const builtImage = `${project}-built-image`
+  const markerVolume = `${project}-marker-volume`
+
   // The interactive surface: as ubuntu (HOME=/nix/ubuntu from passwd),
   // bash -ic sources ~/.bashrc through its interactive region — where the
   // bootstrap's fnm eval lives (bash has no long form for -i either). Root
@@ -401,9 +658,9 @@ describe('user-install', () => {
   // the Tests stack declares it under `environment`, so compose interpolates
   // it from this process — and the Bootstrap script's setup_ssh wires it
   // into authorized_keys on first boot. The Tests stack publishes sshd on a
-  // random port on every interface, resolved below through `compose port`.
-  // Both are throwaway: the key directory goes in afterAll, the port dies
-  // with the container in the global teardown's down.
+  // random port bound to the host's loopback, resolved below through
+  // `compose port`. Both are throwaway: the key directory goes in afterAll,
+  // the port dies with the container in the global teardown's down.
   let keyDir = ''
   let keyPath = ''
   let sshPort = ''
@@ -412,27 +669,15 @@ describe('user-install', () => {
   // wider than env's inferred literal so the key can join it.
   let stackEnv: Record<string, string | undefined> = env
 
-  // Where the published SSH port is reached from. A plain host uses its
-  // own loopback; a runner inside a container (marked by /.dockerenv)
-  // cannot reach the host's loopback, only the host itself through the
-  // default route's gateway — the one host address a container can use to
-  // reach a published port.
-  const defaultGateway = () => {
-    const routes = readFileSync('/proc/net/route', 'utf8')
-    for (const line of routes.split('\n').slice(1)) {
-      const [, destination, gateway] = line.trim().split(/\s+/)
-      if (destination === '00000000' && gateway) {
-        // /proc/net/route stores the gateway little-endian.
-        const bytes = gateway.match(/../g) ?? []
-        if (bytes.length === 4) {
-          const [b0 = '', b1 = '', b2 = '', b3 = ''] = bytes
-          return [b3, b2, b1, b0].map((byte) => Number.parseInt(byte, 16)).join('.')
-        }
-      }
-    }
-    throw new Error('no default route in /proc/net/route')
-  }
-  const sshHost = existsSync('/.dockerenv') ? defaultGateway() : '127.0.0.1'
+  // The SSH target: 127.0.0.1, unconditionally. Wherever the suite is
+  // supported, the daemon it talks to shares the runner's network namespace
+  // — the host's own daemon on a plain host or the CI runner, the Embedded
+  // daemon inside a workspace — and compose's builtin port driver binds
+  // published ports inside that same namespace, so loopback always reaches
+  // the port. (A runner that reaches a host daemon through a mounted socket
+  // — the retired Docker-out-of-Docker shape — has no address that works:
+  // that runner shape is unsupported, and such runs verify in CI.)
+  const sshHost = '127.0.0.1'
 
   // Real-SSH helpers for the PATH-hook surfaces below. ssh has no long
   // options: -i names the identity, -p the port. BatchMode never prompts,
@@ -501,12 +746,15 @@ describe('user-install', () => {
     const containerId = (await $`${compose} ps --quiet workspace`.env(stackEnv).text()).trim()
     container = (await $`docker inspect --format {{.Name}} ${containerId}`.text()).trim().replace(/^\//, '')
 
-    // The Tests stack publishes sshd on a random port on every interface (a
-    // loopback-bound port would be unreachable from a workspace — ADR 0005);
-    // `compose port` names it as `<address>:<port>`. stackEnv keeps every
-    // command against this stack interpolating from the same environment.
+    // The Tests stack publishes sshd on a random port bound to the host's
+    // loopback (the only address the daemon serving this suite always
+    // shares with the runner); `compose port` names it as `<address>:<port>`,
+    // and the assertion pins the loopback binding itself — a move back to
+    // every-interface fails here, not just downstream at the SSH calls.
+    // stackEnv keeps every command against this stack interpolating from
+    // the same environment.
     const published = (await $`${compose} port workspace 22`.env(stackEnv).text()).trim()
-    expect(published).toMatch(/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/)
+    expect(published).toMatch(/^127\.0\.0\.1:\d+$/)
     sshPort = published.split(':')[1] ?? ''
   }, 1_800_000)
 
@@ -524,9 +772,11 @@ describe('user-install', () => {
     // (four since 3.40.1.1); the gradle row pins the 9 line (the bundle
     // names gradle_9 explicitly, since the pinned registry carries both
     // majors side by side); the yq row asserts the Go implementation (the
-    // nixpkgs yq-go rename gotcha); the compose row pins the CLI plugin
-    // nixpkgs' docker-client bundles (composeSupport) — the workspace speaks
-    // `docker compose` out of the box, not just the bare CLI.
+    // nixpkgs yq-go rename gotcha); the compose and buildx rows pin the CLI
+    // plugins the docker package bundles — the workspace speaks
+    // `docker compose` and `docker buildx` out of the box, not just the
+    // bare CLI — and the dockerd rows prove the daemon half landed: the
+    // Embedded daemon's binaries resolve on PATH right after first boot.
     test.each([
       ['java --version', /GraalVM CE/],
       ['gradle --version', /Gradle 9\.\d+/],
@@ -548,6 +798,9 @@ describe('user-install', () => {
       ['shellcheck --version', /version: \d+\.\d+/],
       ['docker --version', /^Docker version \d+/],
       ['docker compose version', /Docker Compose version v?\d+\.\d+/],
+      ['docker buildx version', /buildx v\d+\.\d+/],
+      ['command -v dockerd', /^\/nix\/ubuntu\/\.nix-profile\/bin\/dockerd$/],
+      ['command -v dockerd-rootless', /^\/nix\/ubuntu\/\.nix-profile\/bin\/dockerd-rootless$/],
       ['fnm --version', /^fnm \d+/],
       ['mise --version', miseVersion],
       ['ffmpeg -version', /^ffmpeg version \d+/],
@@ -790,13 +1043,31 @@ describe('user-install', () => {
       expect(await sshCommand('twg --version')).toMatch(/^\d+\.\d+\.\d+$/)
     }, 60_000)
 
-    // The socket-group regression: compose's group_add grants the docker
-    // socket's GID only to the container's process tree, but sshd rebuilds
-    // each session's groups from /etc/group — the entrypoint must
-    // materialize the group and ubuntu's membership there, or every docker
-    // call from an SSH shell dies on EACCES at the socket.
-    test('a login shell carries the docker socket group', async () => {
-      expect((await sshLogin('id --groups')).split(/\s+/)).toContain(env.DOCKER_GID)
+    // The Docker environment on every SSH surface, the successor of the
+    // socket-group regression: the environment being built from scratch, the
+    // baked XDG_RUNTIME_DIR and DOCKER_HOST can only reach a surface through
+    // the Env loader's projection — and the values name the Embedded
+    // daemon's own socket, never a host one. The four surfaces are the ones
+    // a developer (and a coding agent) actually type docker on.
+    test('XDG_RUNTIME_DIR and DOCKER_HOST carry their baked values on every SSH surface', async () => {
+      const baked = '/run/user/1000|unix:///run/user/1000/docker.sock'
+      // The trailing \n in the format keeps the resolved pair on its own
+      // line — on the pty surface a missing newline would run it into the
+      // next prompt — and is trimmed away by the exact-match surfaces.
+      const probe = `printf '%s|%s\\n' "$XDG_RUNTIME_DIR" "$DOCKER_HOST"`
+      // The login shell (the Env loader through /etc/profile.d)…
+      expect(await sshLogin(probe)).toBe(baked)
+      // …the bare `ssh host <cmd>` shell (the loader at the top of
+      // /etc/bash.bashrc)…
+      expect(await sshCommand(probe)).toBe(baked)
+      // …the interactive shell: the pty echoes the piped input back (CRLF
+      // lines), so the resolved pair is matched per line, not compared
+      // whole.
+      expect(await sshInteractive(probe)).toMatch(/^\/run\/user\/1000\|unix:\/\/\/run\/user\/1000\/docker\.sock$/m)
+      // …and the nested non-interactive bash — the coding-agent surface:
+      // the outer command shell's single quotes keep the expansion for the
+      // inner bash, which loads the environment through BASH_ENV.
+      expect(await sshCommand(`bash -c 'printf "%s|%s\\n" "$XDG_RUNTIME_DIR" "$DOCKER_HOST"'`)).toBe(baked)
     }, 60_000)
 
     // The interactive-only carve-out wiring over the real sshd: fnm's eval
@@ -935,7 +1206,406 @@ describe('user-install', () => {
     }, 60_000)
   })
 
+  // The Embedded daemon's tracer bullet — the thinnest complete path
+  // through every layer. The daemon must be off after boot (strictly
+  // on-demand), `dockerd-ctl start` brings it up, and the Embedded daemon —
+  // sharing the workspace's filesystem — resolves **relative** bind mounts
+  // from /nix/ubuntu, which is exactly what the retired host socket could
+  // never do: a nested `docker run` reads a workspace file and the
+  // workspace reads back a file the container wrote, `docker build` builds
+  // from a relative context, and `docker compose up` starts a service
+  // carrying a relative bind whose published port answers inside the
+  // workspace. The block hands the stack on exactly as the
+  // restart and recreate tests need it: the daemon left running and the two
+  // markers in place (the `builtImage` tag and the `markerVolume` volume,
+  // both defined at the user-install level above), and nothing else — the
+  // nested compose service comes down after its check and the scratch
+  // directories go in the afterAll. Every check runs on the ubuntu-user
+  // surface, because the Daemon controller refuses root.
+  describe.skipIf(servingDaemonRootless)('Embedded daemon', () => {
+    test('the daemon is not running after boot', async () => {
+      const status = await execUbuntuQuiet('dockerd-ctl status')
+      expect(status.stdout.toString().trim()).toBe('stopped')
+      expect(status.exitCode).toBe(1)
+    }, 60_000)
+
+    test('dockerd-ctl start brings the daemon up and docker info answers it', async () => {
+      expect(await execUbuntu('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+      // The readiness proof the controller itself waits on: a live server
+      // answering with its version (execUbuntu throws on any failure).
+      expect(await execUbuntu('docker info --format {{.ServerVersion}}')).toMatch(/^\d+\.\d+/)
+    }, 120_000)
+
+    test('a nested docker run reads and writes a relative bind mount from /nix/ubuntu', async () => {
+      // Relative means relative: the exec lands in /nix/ubuntu and the
+      // mount source is ./embedded-run — a path that exists only inside the
+      // workspace, so a host-side daemon would silently mount an empty
+      // auto-created directory and both halves below would fail.
+      const bothWays = await execUbuntu(`cd /nix/ubuntu
+        mkdir --parents embedded-run
+        echo from-the-workspace > embedded-run/in.txt
+        docker run --rm --volume ./embedded-run:/work alpine:3.21 sh -c 'cat /work/in.txt && echo from-the-container > /work/out.txt'
+        cat embedded-run/out.txt`)
+      expect(bothWays).toBe('from-the-workspace\nfrom-the-container')
+    }, 180_000)
+
+    test('docker build builds from a relative context', async () => {
+      // The test Dockerfile carries no # syntax= directive, so BuildKit
+      // pulls no extra frontend; the tag is the image marker the restart
+      // and recreate tests consume (builtImage, defined above).
+      const built = await execUbuntu(`cd /nix/ubuntu
+        mkdir --parents embedded-build
+        printf 'FROM alpine:3.21\\nRUN echo built-by-the-tests > /marker\\n' > embedded-build/Dockerfile
+        docker build --quiet --tag ${builtImage} ./embedded-build > /dev/null
+        docker run --rm ${builtImage} cat /marker`)
+      expect(built).toBe('built-by-the-tests')
+    }, 300_000)
+
+    test('docker compose up starts a service carrying a relative bind and a published port answers inside the workspace', async () => {
+      // The compose file's ./ resolves against its own directory inside the
+      // workspace; the daemon shares that filesystem, so the nested service
+      // reads the real file. alpine:3.21 again — the one third-party image
+      // the block pulls, reused by every check. Its busybox nc serves the
+      // published port: -l listens, -k keeps accepting (the -e persistent
+      // server), -e hands every connection to /bin/cat, which echoes it
+      // straight back — no package fetched at test time. nc keeps PID 1 in
+      // the foreground like the bare keep-alive command would, and it has
+      // no long options (neither did tail). The port binds the workspace's
+      // own loopback, above the privileged range.
+      await execUbuntu(`cd /nix/ubuntu
+        mkdir --parents embedded-compose/www
+        printf 'served-from-the-workspace' > embedded-compose/www/index.txt
+        printf '%s' 'services:
+          web:
+            image: alpine:3.21
+            command: nc -lk -p 8080 -e /bin/cat
+            volumes:
+              - type: bind
+                source: ./www
+                target: /data
+                read_only: true
+            ports:
+              - target: 8080
+                host_ip: 127.0.0.1
+                published: "18080"
+                protocol: tcp
+        ' > embedded-compose/compose.yaml
+        cd embedded-compose
+        docker compose up --detach`)
+      try {
+        expect(await execUbuntu('cd embedded-compose && docker compose exec web cat /data/index.txt')).toBe(
+          'served-from-the-workspace',
+        )
+        // The published port answers inside the workspace — the daemon
+        // binds it on the workspace's own loopback, and the echo comes back
+        // from the nested container. Polling because the bind takes a
+        // moment; the probe's read -t 5 keeps a silent peer from eating the
+        // budget (bash has no long form for -c; nothrow() turns the failed
+        // probes into exit codes for the loop).
+        let echoed = ''
+        for (let attempt = 0; attempt < 80 && !echoed; attempt++) {
+          const probe = await execUbuntuQuiet(
+            `exec 3<>/dev/tcp/127.0.0.1/18080 && printf 'echo-through-the-compose-port\\n' >&3 && read -t 5 -r line <&3 && printf '%s' "$line"`,
+          )
+          if (probe.exitCode === 0) echoed = probe.stdout.toString().trim()
+          else await Bun.sleep(250)
+        }
+        expect(echoed).toBe('echo-through-the-compose-port')
+      } finally {
+        // The handoff contract: the nested service comes down after its
+        // check, so the later blocks inherit a quiet daemon — quietly, so a
+        // teardown failure never shadows the assertion's own failure.
+        await execUbuntuQuiet('cd embedded-compose && docker compose down')
+      }
+    }, 180_000)
+
+    test('the marker volume holds the file the restart and recreate tests read', async () => {
+      await execUbuntu(`docker volume create ${markerVolume} > /dev/null
+        docker run --rm --volume ${markerVolume}:/data alpine:3.21 sh -c "printf 'survives-recreate' > /data/sentinel.txt"`)
+      expect(
+        await execUbuntu(`docker run --rm --volume ${markerVolume}:/data alpine:3.21 cat /data/sentinel.txt`),
+      ).toBe('survives-recreate')
+    }, 120_000)
+
+    // The daemon-quality checks and the lifecycle contract, proven where a
+    // developer uses them: the SSH login shell and the bare `ssh host <cmd>`
+    // surface (both defined at the user-install level above). Both helpers
+    // throw on a non-zero remote exit — ssh propagates it — so a successful
+    // return already pins exit 0; the unhealthy paths capture the exit code
+    // in the remote script instead, with `printf 'exit=%s\n' "$?"`. From
+    // here on every test below hands the daemon on in the state its name
+    // promises, because the hand-off test at the end pins the state the
+    // restart and recreate tests consume.
+    test('docker info reports a rootless daemon on a native overlay driver with its data root on the /nix volume', async () => {
+      // The format string rides a variable: Bun Shell would read the braces
+      // of a literal template as its own expansion syntax — the same reason
+      // the rootless gate's probe at the top of the file carries one.
+      const infoFormat = 'driver={{.Driver}} root={{.DockerRootDir}} security={{json .SecurityOptions}}'
+      const info = await execUbuntu(`docker info --format '${infoFormat}'`)
+      // A native kernel overlay driver: Docker 29 reports the containerd
+      // image store's driver as overlayfs, older engines as overlay2 — the
+      // vfs fallback or fuse-overlayfs would mean the daemon lost the
+      // unprivileged overlay mount this stack's Runtime posture provides.
+      expect(/^driver=(\S+)/.exec(info)?.[1] ?? '').toMatch(/^(overlayfs|overlay2)$/)
+      expect(info).toContain('root=/nix/ubuntu/.local/share/docker')
+      expect(info).toContain('rootless')
+    }, 60_000)
+
+    test('the controller refuses root on a bare docker exec', async () => {
+      // The exception to the SSH surfaces: root never SSHes into this
+      // workspace, but a bare docker exec is the surface a root-side tool
+      // gets. No bash -c wrapper: the controller binary itself is the
+      // command, and nothrow/quiet captures its refusal as data.
+      const refusal = await $`docker exec ${container} dockerd-ctl status`.nothrow().quiet()
+      expect(refusal.exitCode).toBe(1)
+      expect(refusal.stderr.toString()).toContain('dockerd-ctl must be run as the ubuntu user.')
+    }, 60_000)
+
+    test('dockerd-ctl start is idempotent on both SSH surfaces', async () => {
+      // The daemon is already up here (the block's start test above brought
+      // it), so a start must change nothing on either surface: the same
+      // already-running line, exit 0.
+      const alreadyRunning =
+        /^dockerd-rootless is already running \(pid=\d+, host=unix:\/\/\/run\/user\/1000\/docker\.sock\)\.\nexit=0$/
+      expect(await sshLogin(`dockerd-ctl start; printf 'exit=%s\\n' "$?"`)).toMatch(alreadyRunning)
+      expect(await sshCommand(`dockerd-ctl start; printf 'exit=%s\\n' "$?"`)).toMatch(alreadyRunning)
+    }, 120_000)
+
+    test('dockerd-ctl status prints one line and exits 0 while healthy, on both SSH surfaces', async () => {
+      const healthy = /^running \(pid=\d+, host=unix:\/\/\/run\/user\/1000\/docker\.sock\)\nexit=0$/
+      expect(await sshCommand(`dockerd-ctl status; printf 'exit=%s\\n' "$?"`)).toMatch(healthy)
+      expect(await sshLogin(`dockerd-ctl status; printf 'exit=%s\\n' "$?"`)).toMatch(healthy)
+    }, 120_000)
+
+    test('dockerd-ctl logs prints the daemon log on both SSH surfaces', async () => {
+      // Bare logs prints the whole log: the controller's own launch markers
+      // (one per start) and the daemon's words must both be in it. Extra
+      // arguments ride through to tail.
+      const logs = await sshLogin('dockerd-ctl logs')
+      expect(logs).toContain('=== dockerd-ctl start (')
+      expect(logs).toContain('level=info')
+      expect(await sshCommand('dockerd-ctl logs --lines=1')).not.toBe('')
+    }, 120_000)
+
+    test('dockerd-ctl stop is idempotent on both SSH surfaces and status reports the daemon stopped', async () => {
+      expect(await sshCommand('dockerd-ctl stop')).toMatch(/^dockerd-rootless stopped \(pid=\d+\)\.$/)
+      // The second stop finds no PID file at all (the first removed it) —
+      // the exact line that variant prints.
+      expect(await sshLogin('dockerd-ctl stop')).toBe('dockerd-rootless is already stopped.')
+      // The unhealthy half of the status contract: one word, exit 1.
+      expect(await sshCommand(`dockerd-ctl status; printf 'exit=%s\\n' "$?"`)).toBe('stopped\nexit=1')
+    }, 120_000)
+
+    test('dockerd-ctl start brings the stopped daemon back and restart is stop then start', async () => {
+      expect(await sshCommand('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+      // Both halves verbatim on one surface's stdout — the stopped line of
+      // the stop, the started line of the fresh launch — and a healthy
+      // one-line status after.
+      expect(await sshLogin('dockerd-ctl restart')).toMatch(
+        /^dockerd-rootless stopped \(pid=\d+\)\.\ndockerd-rootless started \(pid=\d+, host=/,
+      )
+      expect(await sshCommand('dockerd-ctl status')).toMatch(
+        /^running \(pid=\d+, host=unix:\/\/\/run\/user\/1000\/docker\.sock\)$/,
+      )
+    }, 180_000)
+
+    test('a SIGKILL on the daemon leaves status reporting stopped and start recovers', async () => {
+      // The recorded PID is the controller's own notion of "the daemon": the
+      // process the PID file names — the rootlesskit that dockerd-rootless
+      // exec'd into. SIGKILL is the crash a developer cannot intercept (no
+      // handler, no clean shutdown), so recovery must work from the on-disk
+      // state alone; kill is a bash builtin with no long options.
+      const pid = await sshCommand('cat /run/user/1000/dockerd.pid')
+      expect(pid).toMatch(/^\d+$/)
+      await sshCommand(`kill -s KILL ${pid}`)
+      // The kill lands asynchronously for an observer, and the dead process
+      // stays a zombie until the workspace's init reaps it — while it
+      // lingers, the controller's PID-reuse guard legitimately counts the
+      // recorded PID as alive, and `status` reports stopped only through its
+      // readiness half. Poll until both the verdict (stopped, exit 1) and
+      // the reaping (the PID gone — a zombie still answers kill -0) hold,
+      // the same state a developer's delayed retry finds.
+      let status = ''
+      for (let attempt = 0; attempt < 40; attempt++) {
+        status = await sshCommand(
+          `dockerd-ctl status; printf 'exit=%s\\n' "$?"; if kill -0 ${pid} 2> /dev/null; then printf 'pid=live\\n'; else printf 'pid=gone\\n'; fi`,
+        )
+        if (status === 'stopped\nexit=1\npid=gone') break
+        await Bun.sleep(500)
+      }
+      expect(status).toBe('stopped\nexit=1\npid=gone')
+      // Recovery is a fresh launch — only the launch path prints "started".
+      expect(await sshCommand('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+      expect(await sshCommand('dockerd-ctl status')).toMatch(
+        /^running \(pid=\d+, host=unix:\/\/\/run\/user\/1000\/docker\.sock\)$/,
+      )
+    }, 180_000)
+
+    // The test host speaks the echo protocol through a raw socket: the nc
+    // server below talks no HTTP, so curl has nothing to probe with on this
+    // side. The helper connects, sends one line and resolves with the
+    // echoed line back — an empty string on any failure or silence (5 s),
+    // so the caller's poll loop treats it exactly like its other failed
+    // probes.
+    const echoOverTcp = (port: number, line: string) =>
+      new Promise<string>((resolve) => {
+        const socket = netConnect({ host: '127.0.0.1', port })
+        const done = (value: string) => {
+          socket.destroy()
+          resolve(value)
+        }
+        const timer = setTimeout(() => done(''), 5_000)
+        socket.once('error', () => {
+          clearTimeout(timer)
+          done('')
+        })
+        socket.once('connect', () => socket.write(`${line}\n`))
+        socket.once('data', (data: Buffer) => {
+          clearTimeout(timer)
+          done(data.toString().trim())
+        })
+      })
+
+    test('a nested container publishing a port answers inside the workspace and over an SSH local forward', async () => {
+      // Base alpine's busybox nc is the whole server: -l listens, -k keeps
+      // accepting (the -e persistent server), -e hands every connection to
+      // /bin/cat, which echoes it straight back — the one third-party image
+      // the block pulls serves this check too, with no package fetched at
+      // test time (busybox has no httpd, and nc has no long options). The
+      // published port binds the workspace's loopback and sits well above
+      // the privileged range. The container rides its ID, not a fixed name:
+      // this daemon and its volume outlive this block, so a name could
+      // collide with a stale container from an earlier run.
+      const listener = await execUbuntu(
+        'docker run --detach --rm --publish 127.0.0.1:18081:8080 alpine:3.21 nc -lk -p 8080 -e /bin/cat',
+      )
+      // The local half of the forward binds the test host, where another
+      // worktree's suite may run beside this one — an ephemeral listener
+      // reserves a free port and steps aside before ssh takes it. The type
+      // leaves the bound port undefined-able, but a served socket always
+      // has one: a missing port means the reservation itself failed.
+      const reserve = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
+      const tunnelPort = reserve.port
+      if (tunnelPort === undefined) throw new Error('the ephemeral port reservation came back without a port')
+      reserve.stop(true)
+      // ssh has no long options for these: -N forwards only (no shell), -L
+      // is the local forward, and ExitOnForwardFailure turns a failed bind
+      // into a dead tunnel instead of a silent one.
+      const tunnel = Bun.spawn(
+        [
+          'ssh',
+          ...sshOptions(),
+          '-N',
+          '-o',
+          'ExitOnForwardFailure=yes',
+          '-L',
+          `127.0.0.1:${tunnelPort}:127.0.0.1:18081`,
+          `ubuntu@${sshHost}`,
+        ],
+        { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+      )
+      try {
+        // Inside the workspace the published port is the workspace's own
+        // loopback; the echo the tunnel must return, the workspace got
+        // first. Polling because the published bind takes a moment, and the
+        // probe's read -t 5 keeps a silent peer from eating the budget.
+        let inside = ''
+        for (let attempt = 0; attempt < 80 && !inside; attempt++) {
+          const probe = await execUbuntuQuiet(
+            `exec 3<>/dev/tcp/127.0.0.1/18081 && printf 'echo-through-the-workspace\\n' >&3 && read -t 5 -r line <&3 && printf '%s' "$line"`,
+          )
+          if (probe.exitCode === 0) inside = probe.stdout.toString().trim()
+          else await Bun.sleep(250)
+        }
+        expect(inside).toBe('echo-through-the-workspace')
+        let forwarded = ''
+        for (let attempt = 0; attempt < 40 && !forwarded; attempt++) {
+          // A tunnel that died (forward refused, port raced away) must not
+          // buy the loop its full wait — the echo would never arrive.
+          if (tunnel.exitCode !== null) break
+          forwarded = await echoOverTcp(tunnelPort, 'echo-through-the-ssh-forward')
+          if (!forwarded) await Bun.sleep(250)
+        }
+        expect(forwarded).toBe('echo-through-the-ssh-forward')
+      } finally {
+        // The hand-off: the service comes down, quietly, so a teardown
+        // failure never shadows the assertions — the daemon stays running
+        // for the blocks behind this one.
+        tunnel.kill()
+        await tunnel.exited
+        await execUbuntuQuiet(`docker stop ${listener} > /dev/null`)
+      }
+    }, 240_000)
+
+    test('the daemon is left running for the restart and recreate tests', async () => {
+      expect(await execUbuntu('dockerd-ctl status')).toMatch(
+        /^running \(pid=\d+, host=unix:\/\/\/run\/user\/1000\/docker\.sock\)$/,
+      )
+      // Both markers intact after the lifecycle dance: the stop, restart and
+      // crash recovery above replaced the daemon process, never its data —
+      // the built image and the named volume live on the /nix volume.
+      expect(await execUbuntu(`docker run --rm ${builtImage} cat /marker`)).toBe('built-by-the-tests')
+      expect(
+        await execUbuntu(`docker run --rm --volume ${markerVolume}:/data alpine:3.21 cat /data/sentinel.txt`),
+      ).toBe('survives-recreate')
+    }, 180_000)
+
+    afterAll(async () => {
+      // Nothing but the daemon and the two markers carries past the block:
+      // the scratch directories the run, build and compose checks made go
+      // now (quietly — a teardown failure must not shadow a test failure).
+      await execUbuntuQuiet(
+        'rm --recursive --force /nix/ubuntu/embedded-run /nix/ubuntu/embedded-build /nix/ubuntu/embedded-compose',
+      )
+    }, 60_000)
+  })
+
   describe('second boot', () => {
+    // The daemon's half of the restart promise (spec decisions 4 and 11): a
+    // restart is a boot — the entrypoint re-runs and never starts the
+    // daemon — and its runtime-directory repair clears exactly the
+    // ephemeral state a same-container restart would leave behind (/run
+    // sits on the writable layer, not a tmpfs), keeping the daemon log as
+    // the one file worth carrying across boots. Gated beside the
+    // pre-existing test below, which must keep running under a rootless
+    // serving daemon.
+    test.skipIf(servingDaemonRootless)(
+      'a restart stops the daemon, cleans the runtime directory, and dockerd-ctl start brings it back',
+      async () => {
+        // The flow's own precondition, never the Embedded daemon block's end
+        // state: the daemon runs so the restart has something to stop.
+        if ((await execUbuntuQuiet('dockerd-ctl status')).exitCode !== 0) {
+          await execUbuntu('dockerd-ctl start')
+        }
+
+        // The restart itself, exactly the way the pre-existing test below
+        // does it: compose restart re-runs the entrypoint in the same
+        // container, and up --wait re-gates on the sshd healthcheck
+        // (stackEnv keeps the create-time config, so no drift recreates it).
+        await $`${compose} restart workspace`.env(env).quiet()
+        await $`${compose} up --detach --wait --wait-timeout 600`.env(stackEnv)
+
+        // The daemon reports stopped — the entrypoint never starts it…
+        const status = await execUbuntuQuiet('dockerd-ctl status')
+        expect(status.stdout.toString().trim()).toBe('stopped')
+        expect(status.exitCode).toBe(1)
+        // …the repair removed the stale socket, PID file and rootlesskit
+        // state directory…
+        const runtimeEntries = (await execUbuntu('ls --almost-all /run/user/1000')).split('\n')
+        expect(runtimeEntries).not.toContain('docker.sock')
+        expect(runtimeEntries).not.toContain('dockerd.pid')
+        expect(runtimeEntries).not.toContain('dockerd-rootless')
+        // …and the daemon log is still there.
+        expect(runtimeEntries).toContain('dockerd.log')
+
+        // One command brings the daemon back. From here on it runs again:
+        // the pre-existing restart test below restarts the container itself
+        // and never touches the daemon, so this leaves it unaffected.
+        expect(await execUbuntu('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+      },
+      300_000,
+    )
+
     test('a restart skips provisioning and comes back with tools intact', async () => {
       // The entrypoint's already-bootstrapped detection (bun on PATH — the
       // default ENTRYPOINT_USER_INSTALL_CHECK sentinel) must skip the
@@ -983,8 +1653,9 @@ describe('user-install', () => {
 
       // The recreate brought a new container with a new published port; the
       // SSH assertion below needs today's mapping, not the first boot's.
+      // The binding stays on the loopback the harness pins at first boot.
       const republished = (await $`${compose} port workspace 22`.env(recreateEnv).text()).trim()
-      expect(republished).toMatch(/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/)
+      expect(republished).toMatch(/^127\.0\.0\.1:\d+$/)
       sshPort = republished.split(':')[1] ?? ''
 
       // The new container's logs cover its whole life, so no --since: the
@@ -1011,6 +1682,56 @@ describe('user-install', () => {
       // …and a representative tool runs.
       expect(await execBare('java --version')).toMatch(/GraalVM CE/)
     }, 300_000)
+
+    // The daemon's half of the persistence promise (spec decision 11): the
+    // kept /nix volume carries everything the Embedded daemon stored there,
+    // so recreating the container keeps both markers — the built image and
+    // the named volume — while the fresh container's runtime directory
+    // starts clean (/run comes from the image, not the old container's
+    // writable layer) and the daemon again takes one command to come back.
+    // Gated beside the pre-existing test above, which must keep running
+    // under a rootless serving daemon.
+    test.skipIf(servingDaemonRootless)(
+      'down keeping volumes, then up, boots with a clean runtime directory and the daemon markers intact',
+      async () => {
+        // The flow's own precondition, never the earlier block's end state
+        // or the test beside this one: the daemon runs while the container
+        // is torn down, the way a developer's recreate finds it.
+        if ((await execUbuntuQuiet('dockerd-ctl status')).exitCode !== 0) {
+          await execUbuntu('dockerd-ctl start')
+        }
+
+        // No --volumes: the named nix volume is exactly what must survive.
+        await $`${compose} down --remove-orphans`.env(stackEnv).quiet()
+        await $`${compose} up --detach --wait --wait-timeout 600`.env(stackEnv).quiet()
+
+        // The recreate brought a new container with a new published port;
+        // refresh it here so anything after this block that needs the SSH
+        // surface reads today's mapping, not the first boot's. The binding
+        // stays on the loopback the harness pins at first boot.
+        const republished = (await $`${compose} port workspace 22`.env(stackEnv).text()).trim()
+        expect(republished).toMatch(/^127\.0\.0\.1:\d+$/)
+        sshPort = republished.split(':')[1] ?? ''
+
+        // The fresh container's runtime directory starts clean — nothing in
+        // it, the daemon's ephemeral state included.
+        expect(await execUbuntu('ls --almost-all /run/user/1000')).toBe('')
+
+        // One command brings the daemon back on the kept volume…
+        expect(await execUbuntu('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+        // …and both markers the Embedded daemon block left are still there:
+        // the built image (a missing one would fail the run with a pull
+        // error) still prints its marker…
+        expect(await execUbuntu(`docker run --rm ${builtImage} cat /marker`)).toBe('built-by-the-tests')
+        // …and a container mounting the named volume still finds the file.
+        expect(
+          await execUbuntu(`docker run --rm --volume ${markerVolume}:/data alpine:3.21 cat /data/sentinel.txt`),
+        ).toBe('survives-recreate')
+        // Hand-off to bundle skips below: the daemon runs and both markers
+        // are intact — that block tears the volume down at its end.
+      },
+      300_000,
+    )
   })
 
   // The bundle gates end to end: a fresh volume provisioned with one
@@ -1022,7 +1743,9 @@ describe('user-install', () => {
   // anyway) and the last vendor bundle (the tail completed, sentinel
   // included). Ruby is the other: its manager never joins the profile
   // union, and the interactive surface its activation wires must resolve
-  // nothing either.
+  // nothing either. The docker bundle is the third: skipped together with
+  // every other bundle, it must still leave a workspace the Embedded
+  // daemon can join later — one manual install away, never locked out.
   describe('bundle skips', () => {
     const skipContainer = `${project}-skip-bundle`
 
@@ -1038,34 +1761,42 @@ describe('user-install', () => {
     const execSkipInteractive = async (script: string) =>
       $`docker exec --user ubuntu ${skipContainer} bash -ic ${script}`.text().then((stdout) => stdout.trim())
 
+    // The ubuntu-user non-interactive surface bound to the same one-off
+    // container, in the shape of execUbuntu: the Daemon controller refuses
+    // root, so the docker-bundle-skip case's controller checks run here —
+    // as ubuntu, with the baked image ENV and the boot's skip variables
+    // (docker exec carries the container environment) reaching the command.
+    const execSkipUbuntu = async (script: string) =>
+      $`docker exec --user ubuntu ${skipContainer} bash -c ${script}`.text().then((stdout) => stdout.trim())
+
+    // The nothrow shape of the same surface, for the one check whose
+    // expected result is a non-zero exit: dockerd-ctl start refusing to run
+    // while the docker binaries are missing.
+    const execSkipUbuntuQuiet = async (script: string) =>
+      $`docker exec --user ubuntu ${skipContainer} bash -c ${script}`.nothrow().quiet()
+
     // Provisioning gates sshd (the entrypoint execs it only once the
     // bootstrap finishes), so sshd answering inside the container is
-    // itself the provisioning-done probe — the same probe the healthcheck
-    // uses (bash has no long form for -c; /dev/tcp has no long form at
-    // all). nothrow() resolves the exit code instead of throwing on the
-    // failed probes that make up the polling.
+    // itself the provisioning-done probe — waitForSshd runs it; only the
+    // budget differs: the full provisioning window.
     const waitForProvisioning = async () => {
-      const probe = 'exec 3<>/dev/tcp/127.0.0.1/22'
-      const probeOk = async () =>
-        (await $`docker exec ${skipContainer} bash -c ${probe}`.nothrow().quiet()).exitCode === 0
-      const deadline = Date.now() + 900_000
-      while (!(await probeOk())) {
-        if (Date.now() > deadline) throw new Error(`sshd never came up in ${skipContainer}`)
-        await Bun.sleep(1_000)
-      }
+      await waitForSshd(skipContainer, 900_000)
     }
 
-    // The shared boot shape of both tests: reset the project (volumes
-    // included — the bundle variables shape provisioning only, never a
-    // provisioned volume), then one fresh one-off under the skip variable.
-    const bootSkipContainer = async (skipVariable: string) => {
+    // The shared boot shape of every test in the block: reset the project
+    // (volumes included — the bundle variables shape provisioning only,
+    // never a provisioned volume), then one fresh one-off under the given
+    // skip variables — one --env pair each, so a case can boot with several
+    // bundles off at once.
+    const bootSkipContainer = async (...skipVariables: string[]) => {
       await $`${compose} down --volumes --remove-orphans`.env(env).quiet()
       // compose run (no --no-deps): nginx starts as the run's dependency
       // and serves the Web root this tree built, the one this boot fetches
       // the Bootstrap script from. Defensive teardown first: a failed
       // prior run may have left the container behind.
       await $`docker rm --force --volumes ${skipContainer}`.nothrow().quiet()
-      await $`${compose} run --detach --name ${skipContainer} --env ${skipVariable} workspace`.env(env).quiet()
+      const skipArguments = skipVariables.flatMap((skipVariable) => ['--env', skipVariable])
+      await $`${compose} run --detach --name ${skipContainer} ${skipArguments} workspace`.env(env).quiet()
     }
 
     test('SKIP_USER_INSTALL_JAVA=1 provisions the rest without the java bundle', async () => {
@@ -1114,5 +1845,91 @@ describe('user-install', () => {
         await $`docker rm --force --volumes ${skipContainer}`.nothrow().quiet()
       }
     }, 960_000)
+
+    // The docker bundle skipped is never a lockout: the image alone keeps
+    // the Embedded daemon's inert prerequisites (the Image contract's
+    // rootless groundwork) and both baked variables, the Daemon controller
+    // refuses to act while the binaries are missing — checking the binaries,
+    // never the skip variable — and a later manual install just works, with
+    // the skip still set in the environment. To keep the boot short, every
+    // other skippable bundle is off too: the always-on linux bundle is all
+    // this case needs. Gated like the other Embedded-daemon checks: a
+    // rootless serving daemon cannot host the Embedded daemon this case
+    // ends by starting.
+    test.skipIf(servingDaemonRootless)(
+      'SKIP_USER_INSTALL_DOCKER=1 skips the docker bundle and a later manual install still works',
+      async () => {
+        await bootSkipContainer(
+          'SKIP_USER_INSTALL_DOCKER=1',
+          'SKIP_USER_INSTALL_GOLANG=1',
+          'SKIP_USER_INSTALL_JAVA=1',
+          'SKIP_USER_INSTALL_NODE=1',
+          'SKIP_USER_INSTALL_PHP=1',
+          'SKIP_USER_INSTALL_PYTHON=1',
+          'SKIP_USER_INSTALL_RUBY=1',
+          'SKIP_USER_INSTALL_RUST=1',
+          'SKIP_USER_INSTALL_CLAUDE=1',
+          'SKIP_USER_INSTALL_OPENCODE=1',
+          'SKIP_USER_INSTALL_BUN=1',
+        )
+
+        try {
+          await waitForProvisioning()
+
+          // The bootstrap did run — the marker, not the global skip — and
+          // it said so about the skipped bundle, under the exact variable
+          // name.
+          const logs = await $`docker logs ${skipContainer}`.text()
+          expect(logs).toContain(bootstrapMarker)
+          expect(logs).toContain('Skipping the DOCKER bundle (SKIP_USER_INSTALL_DOCKER=1).')
+
+          // None of the bundle's three binaries resolve — the bundle is
+          // what delivers them; the image never carried any.
+          expect(await execSkipUbuntu('command -v docker || true')).toBe('')
+          expect(await execSkipUbuntu('command -v dockerd || true')).toBe('')
+          expect(await execSkipUbuntu('command -v dockerd-rootless || true')).toBe('')
+
+          // The Image contract's inert prerequisites all stayed: the
+          // demoted uidmap helpers with their file capabilities, the ubuntu
+          // subordinate-ID lines, and the runtime directory — everything
+          // the daemon needs that the read-only store could never carry.
+          expect(await execSkipUbuntu('stat --format=%a /usr/bin/newuidmap')).toBe('755')
+          expect(await execSkipUbuntu('getcap /usr/bin/newuidmap')).toBe('/usr/bin/newuidmap cap_setuid=ep')
+          expect(await execSkipUbuntu('stat --format=%a /usr/bin/newgidmap')).toBe('755')
+          expect(await execSkipUbuntu('getcap /usr/bin/newgidmap')).toBe('/usr/bin/newgidmap cap_setgid=ep')
+          expect(await execSkipUbuntu(`grep --count '^ubuntu:' /etc/subuid`)).toBe('1')
+          expect(await execSkipUbuntu(`grep '^ubuntu:' /etc/subuid`)).toBe('ubuntu:100000:65536')
+          expect(await execSkipUbuntu(`grep --count '^ubuntu:' /etc/subgid`)).toBe('1')
+          expect(await execSkipUbuntu(`grep '^ubuntu:' /etc/subgid`)).toBe('ubuntu:100000:65536')
+          expect(await execSkipUbuntu('stat --format=%U:%G /run/user/1000')).toBe('ubuntu:ubuntu')
+          expect(await execSkipUbuntu('stat --format=%a /run/user/1000')).toBe('700')
+
+          // Both baked variables are still exported, so the controller
+          // would reach the daemon's socket the moment the binaries exist.
+          expect(await execSkipUbuntu('printenv XDG_RUNTIME_DIR')).toBe('/run/user/1000')
+          expect(await execSkipUbuntu('printenv DOCKER_HOST')).toBe('unix:///run/user/1000/docker.sock')
+
+          // Until they do, start refuses with the missing-binary message —
+          // not a refusal of the skip variable.
+          const refused = await execSkipUbuntuQuiet('dockerd-ctl start')
+          expect(refused.exitCode).toBe(1)
+          expect(refused.stderr.toString()).toContain(
+            'dockerd-rootless is not on PATH. Install the docker Bundle (nix profile add nixpkgs#docker).',
+          )
+
+          // The escape hatch: install Docker later, as the message says —
+          // and the daemon just works, with the skip variable still set on
+          // this very surface (docker exec carries the container
+          // environment; the controller never looked at it).
+          await execSkipUbuntu('nix profile add nixpkgs#docker')
+          expect(await execSkipUbuntu('dockerd-ctl start')).toMatch(/^dockerd-rootless started \(pid=\d+/)
+          expect(await execSkipUbuntu('printenv SKIP_USER_INSTALL_DOCKER')).toBe('1')
+          expect(await execSkipUbuntu('docker info --format {{.ServerVersion}}')).toMatch(/^\d+\.\d+/)
+        } finally {
+          await $`docker rm --force --volumes ${skipContainer}`.nothrow().quiet()
+        }
+      },
+      960_000,
+    )
   })
 })
